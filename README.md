@@ -1,60 +1,64 @@
 # LLVMmovfuscator
 
-用 **LLVM** 实现 ARM 平台的 mov-style / data-transfer-style 混淆原型。当前主线是 Apple Silicon 上的 **AArch64MovLite**：用户语义中的 i32 算术/比较在 LLVM IR 中直接展开，控制流降到 block-id dispatch，再通过隔离的 experimental LLVM target 输出 AArch64 汇编并链接运行。
+LLVMmovfuscator is an **LLVM-based ARM mov-style / data-transfer-style obfuscation prototype**. The current mainline target is **AArch64MovLite** on Apple Silicon: user-level i32 arithmetic and comparisons are expanded in LLVM IR, control flow is lowered to block-id dispatch, and an isolated experimental LLVM target emits AArch64 assembly that is linked into a native executable.
 
-这里的 “mov” 在 ARM 语境下不是字面 x86 `mov`，而是受限的 ARM-Lite 模型：用户语义尽量收敛到 `MOV`/`LDR`/`STR` 风格的数据传送和 runtime helper；libc 调用、函数 ABI、栈帧、call/return、符号取址和 runtime dispatch 桩允许使用原生 AArch64 指令。
+In the ARM context, "mov" does not mean the literal x86 `mov` instruction. It means the restricted ARM-Lite model: user semantics are pushed toward `MOV`/`LDR`/`STR`-style data transfer and runtime helpers. libc calls, function ABI, stack frames, call/return, symbol materialization, and runtime dispatch stubs are allowed to use native AArch64 instructions in the current v1 scaffold.
 
-## 仓库结构
+Chinese version: [README.zh-cn.md](README.zh-cn.md)
 
-| 路径 | 说明 |
-|------|------|
-| **src/** | 基于 LLVM 的 ARM mov-style 实现：target-prep Pass（`pass/`）+ 运行时桩（`runtime/`）。见 [src/README.md](src/README.md)。 |
-| **patches/** | 不提交完整 LLVM 源码时保留的 LLVM 侧小补丁。 |
-| **llvm-project-21.1.8/** | 本地 LLVM 21.1.8 源码树，不纳入 Git 提交；用于构建 Pass 与 Clang/opt。 |
-| **docs/DESIGN.md** | 基于 LLVM 的实现方案与阶段规划（推荐先读）。 |
-| **docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md** | AArch64MovLite v1 的实现汇总、关键取舍、验证命令和当前边界。 |
-| **movfuscator/** | 本地原版 M/o/Vfuscator clone，不纳入 Git 提交；用作参考与测试用例来源。 |
-| **tests/** | Unicorn 示例测试、movfuscator validation runner，以及 AArch64MovLite basic C 双轨执行比对。 |
+## Repository Layout
 
-## 目标
+| Path | Description |
+|------|-------------|
+| **src/** | LLVM-based ARM mov-style implementation: target-prep pass (`pass/`) plus runtime stubs (`runtime/`). See [src/README.md](src/README.md). |
+| **patches/** | Small LLVM-side patches kept in Git instead of committing a full LLVM source tree. |
+| **llvm-project-21.1.8/** | Local LLVM 21.1.8 source tree. It is not committed to Git and is used to build the pass, Clang, opt, and llc. |
+| **docs/DESIGN.md** | LLVM implementation design and phase plan. Recommended first read. |
+| **docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md** | AArch64MovLite v1 implementation summary, tradeoffs, verification commands, and current boundaries. |
+| **movfuscator/** | Local clone of the original M/o/Vfuscator. It is not committed to Git and is used as reference material and validation case source. |
+| **tests/** | Unicorn example tests, the movfuscator validation runner, and AArch64MovLite basic C dual-execution comparison. |
 
-- **v1 功能**：在 `-O0` LLVM IR 上覆盖基础 ANSI C 子集，包括 32-bit signed/unsigned int 算术、比较、if/for/while、break/continue、switch、普通函数、递归、局部/全局变量、数组、指针解引用、malloc/free 与 printf/puts/putchar/getchar 等 libc 边界。
-- **v1 实现方式**：`aarch64-movlite-prepare` pass 将用户语义算术/比较直接展开，将分支降到 ARM-Lite dispatch；`llc -march=aarch64movlite` 输出 `.s`，再由系统 clang/assembler 链接为 arm64 Mach-O 可执行文件。AArch64MovLite runner 会检查最终 binary 不含 `__mov_*` helper 符号。
-- **多架构目标**：当前硬验收是 Apple Silicon macOS arm64；ARM32 保留设计兼容，x86 M/o/Vfuscator 子树作为参考实现和 validation case 来源。
+## Goals
 
-## 快速开始
+- **v1 feature scope**: Cover a basic ANSI C subset on `-O0` LLVM IR, including 32-bit signed/unsigned integer arithmetic, comparisons, if/for/while, break/continue, switch, normal functions, recursion, local/global variables, arrays, pointer dereference, malloc/free, and libc boundaries such as printf/puts/putchar/getchar.
+- **v1 implementation path**: The `aarch64-movlite-prepare` pass expands user arithmetic/comparison semantics directly and lowers branches to ARM-Lite dispatch. `llc -march=aarch64movlite` emits `.s`, and the system clang/assembler links an arm64 Mach-O executable. The AArch64MovLite runner checks that the final binary does not contain `__mov_*` helper symbols.
+- **Multi-architecture direction**: The current hard acceptance target is Apple Silicon macOS arm64. ARM32 remains design-compatible. The x86 M/o/Vfuscator subtree remains a reference implementation and validation case source.
 
-本仓库不提交完整 `llvm-project-21.1.8/` 和 `movfuscator/` 大目录。需要在本地准备：
+## Quick Start
+
+This repository does not commit the large `llvm-project-21.1.8/` or `movfuscator/` directories. Prepare them locally:
 
 ```bash
-# 将 LLVM 21.1.8 源码放到 llvm-project-21.1.8/ 后，应用 AArch64MovLite target 注册补丁
+# After placing the LLVM 21.1.8 source tree at llvm-project-21.1.8/,
+# apply the AArch64MovLite target registration patch.
 git apply --unidiff-zero patches/llvm-21.1.8-aarch64movlite-target.patch
 
-# 如需跑 movfuscator validation 用例，将原版仓库 clone 到 movfuscator/
+# To run movfuscator validation cases, clone the original repository locally.
 git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
 ```
 
-- **使用原版编译器**（LCC + mov 后端）
+- **Use the original compiler** (LCC + mov backend)
   ```bash
   cd movfuscator && ./build.sh && sudo ./install.sh
   movcc example.c -o example
   ```
-- **构建 LLVM-mov（使用本地 LLVM）**
+
+- **Build LLVM-mov with the local LLVM tree**
   ```bash
-  # 1. 构建 LLVM（仅需一次；会注册 aarch64movlite target）
+  # 1. Build LLVM once. This registers the aarch64movlite target.
   cmake -S llvm-project-21.1.8/llvm -B build-llvm -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang
   ninja -C build-llvm clang opt llc
 
-  # 2. 构建 Pass 与运行时
+  # 2. Build the pass and runtime.
   cmake -S src -B build -G Ninja -DLLVM_DIR=$PWD/build-llvm/lib/cmake/llvm
   ninja -C build
   ```
-  验证 target 注册：
+  Verify target registration:
   ```bash
   build-llvm/bin/llc --version | grep aarch64movlite
   ```
 
-- **AArch64MovLite 编译流水线**
+- **AArch64MovLite compilation pipeline**
   ```bash
   build-llvm/bin/clang -O0 -S -emit-llvm -target arm64-apple-macosx case.c -o case.ll
   build-llvm/bin/opt -load-pass-plugin build/pass/MovOnlyPass.so \
@@ -64,19 +68,20 @@ git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
   clang -target arm64-apple-macosx case_movlite.s build/runtime/libmov_runtime_stubs.a -o case_movlite
   ```
 
-- **执行比对**
+- **Execution comparison**
   ```bash
   LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
   MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
     python3 tests/run_movfuscator_tests.py
   ```
-  runner 会构建 reference 与 MovLite 两条路径，使用相同 stdin/argv，硬比较 stdout 和 process exit code。
-  ARM64 默认验证 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；其中 `crc32` 当前因 v1 不支持 ordered pointer compare 记录为预期失败。
+  The runner builds both the reference and MovLite paths, runs them with the same stdin/argv, and strictly compares stdout plus process exit code.
 
-- **设计与实现**
-  阅读 [docs/DESIGN.md](docs/DESIGN.md) 了解方案与阶段；阅读 [docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md](docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md) 查看 v1 实现汇总；代码在 `src/`。
+  ARM64 validates `hello`, `prime`, `arithmetic`, `crc32`, and `hanoi` by default. `crc32` is currently recorded as an expected failure because v1 does not support ordered pointer comparisons.
 
-## 参考
+- **Design and implementation notes**
+  Read [docs/DESIGN.md](docs/DESIGN.md) for the design and phase plan. Read [docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md](docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md) for the v1 implementation summary. Source code lives under `src/`.
 
-- [mov is Turing-complete](http://stedolan.net/research/mov.pdf) — Stephen Dolan
-- [M/o/Vfuscator](https://github.com/xoreaxeaxeax/movfuscator) — Chris Domas (@xoreaxeaxeax)
+## References
+
+- [mov is Turing-complete](http://stedolan.net/research/mov.pdf) - Stephen Dolan
+- [M/o/Vfuscator](https://github.com/xoreaxeaxeax/movfuscator) - Chris Domas (@xoreaxeaxeax)
