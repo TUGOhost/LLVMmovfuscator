@@ -1,4 +1,4 @@
-# MovOnlyPass：将 IR 中的算术/比较/分支替换为对 @__mov_* 运行时调用（方案 B）
+# MovOnlyPass：ARM 目标直接展开算术/比较并降低控制流；x86 兼容路径保留 @__mov_* runtime call
 
 add_library(MovOnlyPass MODULE MovOnlyPass.cpp)
 target_include_directories(MovOnlyPass PRIVATE

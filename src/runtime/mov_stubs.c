@@ -44,7 +44,7 @@ void __mov_cond_br(int cond) {  /* cond: 0 or 1 (i1)；目标由全局 __mov_con
 }
 
 /* ARM arm-lite 调度：通过 block ID 跳转表分派，避免 BlockAddress */
-int __dispatch_target;
+extern int __dispatch_target;
 
 #if !defined(__aarch64__) || defined(MOV_RUNTIME_FORCE_C_FALLBACK)
 __attribute__((weak))

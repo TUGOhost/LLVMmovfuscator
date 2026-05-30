@@ -13,13 +13,16 @@
 
 用法：
   python3 tests/run_movfuscator_tests.py [选项] [用例名...]
-  用例名可为 hello、prime、e 等（对应 validation/<名>.c）；不传则运行默认列表。
+  用例名可为 hello、prime、arithmetic、crc32、hanoi 等（对应 validation/<名>.c）；
+  不传则运行默认列表。TARGET 为 arm64/aarch64 时默认列表为
+  hello、prime、arithmetic、crc32、hanoi；其它目标保持 hello。
+  ARM64 下 crc32 当前为预期失败：v1 不支持 ordered pointer compare。
 
 选项：
   -o DIR, --output-dir DIR  将每个用例的编译产物写入 DIR/<用例名>/，不删除，便于查看 .ll、可执行文件等。
 示例：
   python3 tests/run_movfuscator_tests.py -o ./artifacts hello
-  LLVM_BIN=/path/to/llvm-project-21.1.8/build-llvm/bin python3 tests/run_movfuscator_tests.py hello prime
+  MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_movfuscator_tests.py
 """
 
 from __future__ import annotations
@@ -32,13 +35,25 @@ import sys
 import tempfile
 
 from movlite_asm_verifier import CORE_BEGIN, CORE_END, check_movlite_asm_path
+from movlite_symbol_check import (
+    check_no_mov_helper_symbols,
+    check_no_mov_helper_symbols_from_nm,
+)
 
 # 仓库根与 tests 目录
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TESTS_DIR)
 
-# 默认用例：hello 必过；prime/e 等见 tests/README.md
+# 默认用例：非 ARM64 target 保持旧行为；ARM64 使用更完整的 validation 子集。
 DEFAULT_CASES = ["hello"]
+ARM64_DEFAULT_CASES = ["hello", "prime", "arithmetic", "crc32", "hanoi"]
+ARM64_EXPECTED_FAILURES = {
+    "crc32": "ordered pointer comparisons are outside v1",
+}
+CASE_RUN_TIMEOUTS = {
+    "prime": 60,
+    "hanoi": 90,
+}
 DISPATCH_CALL_RE = re.compile(r"\bbl\s+_?_*arm_lite_(?:cond_dispatch|dispatch_return|switch_dispatch)\b")
 FALLBACK_BRANCH_RE = re.compile(r"^\s*(?:b(?:\.[a-z]+)?|tbz|tbnz|cbz|cbnz)\s")
 UNRESOLVED_BLOCKADDR_RE = re.compile(r"^\s*\.quad\s+1\s*$")
@@ -82,6 +97,27 @@ def get_target_args() -> list[str]:
     return ["-target", t] if t else []
 
 
+def is_arm64_target(target: str | None = None) -> bool:
+    t = (target if target is not None else os.environ.get("TARGET", "")).strip().lower()
+    return "arm64" in t or "aarch64" in t
+
+
+def default_cases_for_target(target: str | None = None) -> list[str]:
+    if is_arm64_target(target):
+        return list(ARM64_DEFAULT_CASES)
+    return list(DEFAULT_CASES)
+
+
+def expected_failure_reason(case: str, target: str | None = None) -> str | None:
+    if is_arm64_target(target):
+        return ARM64_EXPECTED_FAILURES.get(case)
+    return None
+
+
+def run_timeout_for_case(case: str) -> int:
+    return CASE_RUN_TIMEOUTS.get(case, 30)
+
+
 def get_mov_pass_name() -> str:
     explicit = os.environ.get("MOV_PASS", "").strip()
     if explicit:
@@ -122,13 +158,18 @@ def need_x86_64_runtime(target: str, stubs_path: str) -> bool:
 def build_x86_64_runtime(build_dir: str, output_dir: str) -> str | None:
     """在 output_dir 下用 -arch x86_64 编译 runtime，返回 libmov_runtime_stubs.a 路径，失败返回 None。"""
     src_runtime = os.path.join(REPO_ROOT, "src", "runtime", "mov_stubs.c")
-    if not os.path.isfile(src_runtime):
+    src_state = os.path.join(REPO_ROOT, "src", "runtime", "mov_state.c")
+    if not os.path.isfile(src_runtime) or not os.path.isfile(src_state):
         return None
     rt_dir = os.path.join(output_dir, "_x86_64_runtime")
     os.makedirs(rt_dir, exist_ok=True)
     obj = os.path.join(rt_dir, "mov_stubs.c.o")
+    obj_state = os.path.join(rt_dir, "mov_state.c.o")
     lib = os.path.join(rt_dir, "libmov_runtime_stubs.a")
-    clang_cmd = ["clang", "-arch", "x86_64", "-c", src_runtime, "-o", obj]
+    clang_cmds = [
+        ["clang", "-arch", "x86_64", "-c", src_runtime, "-o", obj],
+        ["clang", "-arch", "x86_64", "-c", src_state, "-o", obj_state],
+    ]
     if sys.platform == "darwin":
         try:
             r = subprocess.run(
@@ -138,13 +179,15 @@ def build_x86_64_runtime(build_dir: str, output_dir: str) -> str | None:
                 timeout=5,
             )
             if r.returncode == 0 and r.stdout.strip():
-                clang_cmd.extend(["-isysroot", r.stdout.strip()])
+                for clang_cmd in clang_cmds:
+                    clang_cmd.extend(["-isysroot", r.stdout.strip()])
         except (FileNotFoundError, subprocess.TimeoutExpired):
             pass
-    ok, _, err = run_cmd(clang_cmd, cwd=rt_dir)
-    if not ok:
-        return None
-    ok, _, _ = run_cmd(["ar", "rcs", lib, obj], cwd=rt_dir)
+    for clang_cmd in clang_cmds:
+        ok, _, _ = run_cmd(clang_cmd, cwd=rt_dir)
+        if not ok:
+            return None
+    ok, _, _ = run_cmd(["ar", "rcs", lib, obj_state, obj], cwd=rt_dir)
     return lib if ok and os.path.isfile(lib) else None
 
 
@@ -174,18 +217,23 @@ def need_arm_runtime(target: str, stubs_path: str) -> bool:
 def build_arm_runtime(output_dir: str, arch: str, target_triple: str) -> str | None:
     """为指定 ARM 架构交叉编译 runtime。arch: arm64 或 arm32。"""
     src_c = os.path.join(REPO_ROOT, "src", "runtime", "mov_stubs.c")
+    src_state = os.path.join(REPO_ROOT, "src", "runtime", "mov_state.c")
     if arch == "arm64":
         src_asm = os.path.join(REPO_ROOT, "src", "runtime", "arm64_lite_runtime.S")
     else:
         src_asm = os.path.join(REPO_ROOT, "src", "runtime", "arm32_lite_runtime.S")
-    if not os.path.isfile(src_c):
+    if not os.path.isfile(src_c) or not os.path.isfile(src_state):
         return None
     rt_dir = os.path.join(output_dir, f"_arm_{arch}_runtime")
     os.makedirs(rt_dir, exist_ok=True)
     obj_c = os.path.join(rt_dir, "mov_stubs.o")
+    obj_state = os.path.join(rt_dir, "mov_state.o")
     obj_asm = os.path.join(rt_dir, "arm_lite.o")
     lib = os.path.join(rt_dir, "libmov_runtime_stubs.a")
-    clang_cmd = ["clang", "-target", target_triple, "-c", src_c, "-o", obj_c]
+    clang_cmds = [
+        ["clang", "-target", target_triple, "-c", src_c, "-o", obj_c],
+        ["clang", "-target", target_triple, "-c", src_state, "-o", obj_state],
+    ]
     if sys.platform == "darwin":
         try:
             r = subprocess.run(
@@ -195,13 +243,15 @@ def build_arm_runtime(output_dir: str, arch: str, target_triple: str) -> str | N
                 timeout=5,
             )
             if r.returncode == 0 and r.stdout.strip():
-                clang_cmd.extend(["-isysroot", r.stdout.strip()])
+                for clang_cmd in clang_cmds:
+                    clang_cmd.extend(["-isysroot", r.stdout.strip()])
         except (FileNotFoundError, subprocess.TimeoutExpired):
             pass
-    ok, _, _ = run_cmd(clang_cmd, cwd=rt_dir)
-    if not ok:
-        return None
-    objs = [obj_c]
+    for clang_cmd in clang_cmds:
+        ok, _, _ = run_cmd(clang_cmd, cwd=rt_dir)
+        if not ok:
+            return None
+    objs = [obj_state, obj_c]
     if os.path.isfile(src_asm):
         asm_cmd = ["clang", "-target", target_triple, "-c", src_asm, "-o", obj_asm]
         if sys.platform == "darwin":
@@ -469,6 +519,9 @@ def _run_test_in_dir(
         )
         if not ok:
             return False, f"clang asm link failed: {out}{err}"
+        ok_check, check_msg = check_no_mov_helper_symbols(bin_mov, llvm_bin=os.path.dirname(clang))
+        if not ok_check:
+            return False, f"movlite binary check failed: {check_msg}"
     else:
         ok, out, err = run_cmd(
             [clang, ir_mov, stubs, "-o", bin_mov, "-O0"] + target_args + extra_cflags,
@@ -478,7 +531,7 @@ def _run_test_in_dir(
             return False, f"clang link failed: {out}{err}"
 
     # 4) 运行 mov 版并捕获 stdout（x86_64 在 ARM Mac 上用 arch -x86_64）
-    run_timeout = 60 if case == "prime" else 30  # prime 在 Rosetta 下较慢，60s；原生 x86_64 通常足够
+    run_timeout = run_timeout_for_case(case)
     mov_code, mov_stdout, mov_stderr = run_cmd_code(get_run_mov_cmd(bin_mov), cwd=tmp, timeout=run_timeout)
     with open(out_mov, "w", encoding="utf-8") as f:
         f.write(mov_stdout)
@@ -490,7 +543,7 @@ def _run_test_in_dir(
     )
     if not ok_ref:
         return False, f"reference clang failed: {err_ref}"
-    ref_code, ref_stdout, ref_stderr = run_cmd_code(get_run_mov_cmd(bin_ref), cwd=tmp, timeout=30)
+    ref_code, ref_stdout, ref_stderr = run_cmd_code(get_run_mov_cmd(bin_ref), cwd=tmp, timeout=run_timeout)
     with open(out_ref, "w", encoding="utf-8") as f:
         f.write(ref_stdout)
 
@@ -528,7 +581,7 @@ def parse_args() -> tuple[str | None, list[str]]:
             sys.exit(1)
         rest.append(args[i])
         i += 1
-    return output_dir, rest if rest else DEFAULT_CASES
+    return output_dir, rest if rest else default_cases_for_target()
 
 
 def main() -> int:
@@ -547,11 +600,17 @@ def main() -> int:
         print("请克隆 movfuscator 到仓库旁或设置 MOVFUSCATOR 环境变量", file=sys.stderr)
         return 1
 
+    passed = []
+    xfailed = []
     failed = []
     for case in cases:
         ok, msg = test_one(case, validation_dir, llvm_bin, build_dir, output_dir=output_dir)
         if ok:
             print(f"  PASS  {case}")
+            passed.append(case)
+        elif (reason := expected_failure_reason(case)) and reason in msg:
+            print(f"  XFAIL {case}: {reason}")
+            xfailed.append(case)
         else:
             print(f"  FAIL  {case}: {msg}")
             failed.append(case)
@@ -563,7 +622,10 @@ def main() -> int:
     if failed:
         print(f"\n失败: {len(failed)}/{len(cases)} — {failed}")
         return 1
-    print(f"\n全部通过: {len(cases)} 个用例")
+    if xfailed:
+        print(f"\n通过: {len(passed)} 个用例；预期失败: {len(xfailed)} 个 — {xfailed}")
+    else:
+        print(f"\n全部通过: {len(passed)} 个用例")
     return 0
 
 

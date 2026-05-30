@@ -45,12 +45,17 @@ bash tests/scripts/install_unicorn.sh
 # 从仓库根目录执行；LLVM_BIN 可从 build/CMakeCache.txt 自动推导
 python3 tests/run_movfuscator_tests.py
 
+# ARM64 默认运行 hello、prime、arithmetic、crc32、hanoi
+MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py
+
 # 指定用例（对应 movfuscator/validation/<名>.c）
-python3 tests/run_movfuscator_tests.py hello prime
+python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi
 ```
 
 - **有效测试标准**：以 **prime 通过** 为准。hello 因对应二进制未被 mov-only 真正改写，通过不代表控制流正确。
 - **prime**：ARM32/ARM64 使用 **arm-lite 调度循环模型**（block ID + 跳转表），避免 BlockAddress 导致的 SIGBUS。在 **ARM64** 本机测试可设 `TARGET=arm64-apple-macosx`；在 **x86_64** 上验证时可设 `TARGET=x86_64-apple-macosx`，脚本会自动编译 x86_64 runtime 并用 `arch -x86_64` 运行；在 ARM Mac 上通过 Rosetta 跑 x86_64 的 prime 较慢，脚本对 prime 使用更长超时。
+- **ARM64 默认验证集**：`hello`、`prime`、`arithmetic`、`crc32`、`hanoi`。其中 `crc32` 当前因 v1 不支持 ordered pointer compare 报 `XFAIL`；`hanoi` 使用原始默认高度 8，runner 为它配置更长运行超时。
 - **e** 等：e.c 为旧式 C（隐式 int），需放宽编译选项。
 - 可选环境变量：`LLVM_BIN`、`BUILD`、`MOVFUSCATOR`、`TARGET`，见脚本头部注释。
 

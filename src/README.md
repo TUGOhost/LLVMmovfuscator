@@ -1,13 +1,13 @@
 # src — LLVM-mov 实现
 
-本目录为基于 LLVM 的 ARM mov-style 实现，对应 [docs/DESIGN.md](../docs/DESIGN.md) 中的 **AArch64MovLite v1**。v1 采用 target-prep pass + runtime helper + experimental LLVM target 的组合：先把 `-O0` LLVM IR 中的用户语义算术、比较和控制流降到 `__mov_*` helper 与 block-id dispatch，再由 `llc -march=aarch64movlite` 输出 AArch64 汇编。
+本目录为基于 LLVM 的 ARM mov-style 实现，对应 [docs/DESIGN.md](../docs/DESIGN.md) 中的 **AArch64MovLite v1**。v1 采用 target-prep pass + runtime scaffolding + experimental LLVM target 的组合：先把 `-O0` LLVM IR 中的用户语义算术/比较直接展开，把控制流降到 block-id dispatch，再由 `llc -march=aarch64movlite` 输出 AArch64 汇编。
 
 ## 目录
 
 | 子目录   | 说明 |
 |----------|------|
-| **pass/**   | `MovOnlyPass` / `aarch64-movlite-prepare`：将 i32 `add/sub/mul/sdiv/srem/udiv/urem`、整数和指针 eq/ne 比较、`br`、`switch` 降到 `@__mov_*` helper 与 ARM-Lite dispatch。 |
-| **runtime/** | `mov_stubs.c` helper ABI 与 `arm64_lite_runtime.S` dispatch 桩。runtime/libc/ABI scaffolding 属于 v1 豁免范围，不要求自身 ARM-Lite 化。 |
+| **pass/**   | `MovOnlyPass` / `aarch64-movlite-prepare`：将 i32 `add/sub/mul/sdiv/srem/udiv/urem`、整数和指针 eq/ne 比较直接展开，将 `br`、`switch` 降到 ARM-Lite dispatch。 |
+| **runtime/** | `mov_state.c` dispatch state、`mov_stubs.c` 兼容 helper ABI 与 `arm64_lite_runtime.S` dispatch 桩。runtime/libc/ABI scaffolding 属于 v1 豁免范围，不要求自身 ARM-Lite 化。 |
 
 ## 构建
 
@@ -51,10 +51,11 @@ ninja -C build
 ## 当前支持（AArch64MovLite v1）
 
 - 仅承诺 `-O0` LLVM IR。
-- i32 `add/sub/mul/sdiv/srem/udiv/urem` → `@__mov_*` helper。
-- signed/unsigned integer `icmp` → `@__mov_icmp_*` helper。
-- pointer `eq/ne` → `@__mov_icmp_ptr_*` helper；ordered pointer compare 不支持。
+- i32 `add/sub/mul/sdiv/srem/udiv/urem` → ARM-Lite 路径直接展开为 IR；除零保持当前 helper 语义，返回 0。
+- signed/unsigned integer `icmp` → ARM-Lite 路径直接展开为 IR `icmp`。
+- pointer `eq/ne` → ARM-Lite 路径直接展开为 IR `icmp`；ordered pointer compare 不支持。
 - `br` 与 `switch` → ARM-Lite block-id dispatch；runner 会清理 dispatch 调用后的 native fallback branch 并检查 block table 不含 unresolved `.quad 1`。
+- AArch64MovLite runner 会检查最终 binary 不含 `__mov_*` helper 符号；`mov_stubs.c` helper 保留给兼容/fallback 路径。
 - 普通函数、递归、局部/全局变量、char/int 数组、指针解引用、指针加减、字符串字面量、malloc/free、printf/puts/putchar/getchar 通过基础 C suite 覆盖。
 
 ## 明确不支持（v1）
@@ -67,5 +68,7 @@ float、vector、atomic、inline asm、function pointer / indirect call，以及
 build-llvm/bin/llc --version | grep aarch64movlite
 LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
 MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
-  python3 tests/run_movfuscator_tests.py hello prime arithmetic
+  python3 tests/run_movfuscator_tests.py
 ```
+
+ARM64 默认运行 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；`crc32` 当前命中 ordered pointer compare 边界，作为预期失败记录。
