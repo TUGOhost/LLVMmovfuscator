@@ -1,0 +1,17 @@
+# Local dependency/source trees that are too large to commit.
+llvm-project-21.1.8/
+movfuscator/
+
+# Build outputs.
+build/
+build-llvm/
+artifacts/
+
+# Python/test caches.
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Local editor/system files.
+.DS_Store
+.cursor/
