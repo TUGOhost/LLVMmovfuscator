@@ -1,10 +1,12 @@
-# AArch64MovLite v1 实现汇总
+# AArch64MovLite v1 Implementation Summary
 
-本文汇总当前 ARM64 mov-style 混淆闭环的实现状态。目标不是声明已经实现了严格的 pure-mov 后端，而是记录 v1 已经跑通的工程链路、关键取舍、验证方式和后续边界。
+Chinese version: [AARCH64_MOVLITE_V1_IMPLEMENTATION.zh-cn.md](AARCH64_MOVLITE_V1_IMPLEMENTATION.zh-cn.md)
 
-## 1. 目标
+This document summarizes the current ARM64 mov-style obfuscation closed loop. It does not claim that a strict pure-mov backend is complete. Instead, it records the engineering path that v1 currently runs end to end, the key tradeoffs, verification method, and current boundaries.
 
-AArch64MovLite v1 的目标是在 Apple Silicon macOS 上跑通第一阶段闭环：
+## 1. Goal
+
+AArch64MovLite v1 aims to complete the first-stage loop on Apple Silicon macOS:
 
 ```text
 C source
@@ -16,113 +18,117 @@ C source
   -> compare with reference executable
 ```
 
-v1 的核心验收不是“看起来能编译”，而是每个 case 都走双轨执行比对：
+The core acceptance criterion is not "it appears to compile". Every case must run through dual-path execution comparison:
 
-- reference：`clang -O0 case.c -o case_ref`
-- MovLite：`clang -> opt target-prep -> llc AArch64MovLite -> clang link`
-- 使用相同 argv、stdin fixture、运行环境
-- stdout 必须完全一致
-- process exit code 必须完全一致
-- stderr 暂不作为硬验收，除非 case 明确声明
+- reference: `clang -O0 case.c -o case_ref`
+- MovLite: `clang -> opt target-prep -> llc AArch64MovLite -> clang link`
+- same argv, stdin fixture, and execution environment
+- stdout must match exactly
+- process exit code must match exactly
+- stderr is not a hard acceptance signal unless the case explicitly declares it
 
-## 2. 当前架构
+## 2. Current Architecture
 
-当前实现分为四层：
+The current implementation has four layers:
 
 ```text
 Clang frontend
-  生成 -O0 LLVM IR
+  generates -O0 LLVM IR
 
 MovOnlyPass / aarch64-movlite-prepare
-  把用户语义中的 i32 算术/比较直接展开，把 br/switch 降到 inline asm block-id dispatch
+  expands user-level i32 arithmetic/comparisons directly
+  lowers br/switch to inline-asm block-id dispatch
 
 AArch64MovLite LLVM target
-  复用 AArch64 backend 输出 arm64 汇编，使 llc 能识别独立 target/triple
+  reuses the AArch64 backend for arm64 assembly output
+  lets llc recognize an independent target/triple
 
 runtime / libc boundary
-  保留 __mov_* 兼容 helper 与 dispatch state；libc、ABI、栈帧、call/return 属于 v1 豁免范围
+  keeps __mov_* compatibility helpers and dispatch state
+  treats libc, ABI, stack frame, call/return as v1 exemptions
 ```
 
-ARM 语境下的 “mov” 指 ARM-Lite / data-transfer-style 约束，不是字面 x86 `mov`。v1 允许 runtime、libc 边界、函数 ABI scaffolding、栈帧、call/return、符号取址使用原生 AArch64 指令。
-当前只承诺 `-O0` IR；`-O2`/`-O3` 即使偶尔能编译，也不作为混淆正确性或语义正确性的验收路径。
+In the ARM context, "mov" means the ARM-Lite / data-transfer-style constraint, not the literal x86 `mov` instruction. v1 allows runtime, libc boundaries, function ABI scaffolding, stack frames, call/return, and symbol materialization to use native AArch64 instructions.
 
-### 2.1 语义 v1 substrate
+The current contract is only for `-O0` IR. Even if `-O2` or `-O3` happens to compile, it is not an accepted path for obfuscation correctness or semantic correctness.
 
-新增 `src/runtime/movlite_semantics.{h,c}` 作为 strict core 语义模型和后续 lowering 的公共契约。它不声称当前 LLVM pass 已经完整生成 strict core，而是先把容易漂移的语义边界固定下来：
+### 2.1 Semantic v1 Substrate
 
-- **值 ABI**：`BoolOff = 0/8`，`ByteOff = raw_byte * 8`，`i32 = {b0,b1,b2,b3}` byte-vector；strict core 不在运行时用 shift/multiply/add 计算 `ByteOff`。
-- **值相等**：`EQ_VALUE` 先把 byte 值映射到 `canonical_byte_cells[ByteOff]`，再用 `ALIAS_EQ_ADDR`；因此 `x=5,y=5` 为 true，即使二者变量 cell 地址不同。
-- **inactive safety**：`GATED_LOAD`、`GATED_STORE`、`GATED_TABLE_LOOKUP` 的语义要求 inactive path 只访问 dummy readable/write cells，nested lookup 的每层 table pointer 和 index 都必须 safe。
-- **vPC 双缓冲**：每轮 sweep 开始 `vpc_next = vpc_cur`，所有 block 只读 `vpc_cur`，`UPDATE_VPC*` 只写 `vpc_next`，sweep 末尾 commit。
-- **状态策略**：v1 只对 vPC 双缓冲；普通 scalar / restricted virtual memory cell 立即写。Phi 通过 predecessor-edge active gated writes 表达。
-- **受限 virtual memory**：v1 地址语义是 `object_id + ByteOff`，只覆盖 compiler-created locals/globals/simple arrays；任意 native pointer dereference 仍不属于 strict v1。
-- **外部调用**：strict v1 不支持普通 call；engineering stub 使用 `request_valid/request_done/return_block` single-shot handshake，避免同一个 source-level call 被多轮 sweep 重复执行。
+`src/runtime/movlite_semantics.{h,c}` defines a strict core semantic model and a shared contract for future lowering. It does not claim that the current LLVM pass already emits the full strict core. It fixes the semantic boundaries that otherwise tend to drift:
 
-这些语义有独立单元测试覆盖；当前 pass 已先把 AArch64MovLite 算术/比较 helper call 消掉，后续任务应继续把直接展开的 native IR 替换为该 substrate 所描述的 mov-like IR。
+- **Value ABI**: `BoolOff = 0/8`, `ByteOff = raw_byte * 8`, and `i32 = {b0,b1,b2,b3}` byte-vector. The strict core does not compute `ByteOff` at runtime with shift/multiply/add.
+- **Value equality**: `EQ_VALUE` first maps byte values to `canonical_byte_cells[ByteOff]`, then uses `ALIAS_EQ_ADDR`. Therefore `x=5,y=5` is true even if the two variables live in different cells.
+- **Inactive safety**: `GATED_LOAD`, `GATED_STORE`, and `GATED_TABLE_LOOKUP` require inactive paths to access only dummy readable/writable cells. Every table pointer and index in nested lookups must be safe.
+- **vPC double buffering**: each sweep starts with `vpc_next = vpc_cur`. Blocks read only `vpc_cur`; `UPDATE_VPC*` writes only `vpc_next`; the sweep commits at the end.
+- **State strategy**: v1 double-buffers only vPC. Ordinary scalar and restricted virtual-memory cells are written immediately. Phi nodes are represented as active gated writes on predecessor edges.
+- **Restricted virtual memory**: v1 address semantics are `object_id + ByteOff` and only cover compiler-created locals, globals, and simple arrays. Arbitrary native pointer dereference is still outside strict v1.
+- **External calls**: strict v1 does not support ordinary calls. The engineering stub uses a single-shot `request_valid/request_done/return_block` handshake to avoid executing the same source-level call repeatedly across multiple sweeps.
 
-### 2.2 strict core verifier
+These semantics have independent unit-test coverage. The current pass has already removed AArch64MovLite arithmetic/comparison helper calls; later work should continue replacing the directly expanded native IR with mov-like IR described by this substrate.
 
-新增 `tests/movlite_asm_verifier.py` 作为反汇编/汇编文本白名单检查器。检查范围由 `__movlite_core_begin` / `__movlite_core_end` 标记；没有 marker 的旧式产物只走 legacy runner 检查，避免把 runtime/ABI scaffold 误判为 pure core。
+### 2.2 Strict Core Verifier
 
-strict whitelist 当前只接受保守 forms：
+`tests/movlite_asm_verifier.py` is an assembly/disassembly allowlist checker. Its scope is delimited by `__movlite_core_begin` / `__movlite_core_end`. Legacy artifacts without markers only use legacy runner checks, so runtime/ABI scaffolding is not misclassified as pure core.
+
+The strict whitelist currently accepts only conservative forms:
 
 ```text
 MOVZ/MOVK
-MOV register copy 或接受的 alias policy
+MOV register copy, or forms accepted by the alias policy
 LDR/STR [xBase]
-LDR/STR [xBase, xOffset]，不带 extend/shift
+LDR/STR [xBase, xOffset], without extend/shift
 ```
 
-拒绝项包括 `ADD/SUB/LSL/CMP/CSEL/B.cond/CBZ/TBZ/LDP/STP`、SP-relative spill、pre/post-index、literal load，以及 scaled/extended addressing。Engineering mode 只允许 `ADRP` 后紧跟同一寄存器的 `ADD ... @PAGEOFF` 作为地址 materialization；其它 `ADD` 仍失败。
+Rejected forms include `ADD/SUB/LSL/CMP/CSEL/B.cond/CBZ/TBZ/LDP/STP`, SP-relative spills, pre/post-index addressing, literal loads, and scaled/extended addressing. Engineering mode allows only an `ADRP` immediately followed by `ADD ... @PAGEOFF` on the same register for address materialization; other `ADD` instructions still fail.
 
-## 3. LLVM target 注册
+## 3. LLVM Target Registration
 
-新增 experimental target：
+The vendored LLVM tree adds an experimental target:
 
-- target name：`aarch64movlite`
-- display name：`AArch64MovLite (little endian)`
-- triple：`aarch64movlite-apple-macosx`
+- target name: `aarch64movlite`
+- display name: `AArch64MovLite (little endian)`
+- triple: `aarch64movlite-apple-macosx`
 
-涉及文件：
+Files involved:
 
-| 文件 | 作用 |
-|------|------|
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/TargetInfo/AArch64TargetInfo.h` | 声明 `getTheAArch64MovLiteTarget()` |
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/TargetInfo/AArch64TargetInfo.cpp` | 注册 `aarch64movlite` target |
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp` | 绑定 `AArch64leTargetMachine` |
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/MCTargetDesc/AArch64MCTargetDesc.cpp` | 注册 MC 层组件 |
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/AArch64AsmPrinter.cpp` | 注册 asm printer |
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp` | 注册 asm parser |
-| `llvm-project-21.1.8/llvm/lib/Target/AArch64/Disassembler/AArch64Disassembler.cpp` | 注册 disassembler/symbolizer |
-| `llvm-project-21.1.8/llvm/lib/TargetParser/Triple.cpp` | 让 `aarch64movlite` 解析为 AArch64 arch |
+| File | Purpose |
+|------|---------|
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/TargetInfo/AArch64TargetInfo.h` | Declares `getTheAArch64MovLiteTarget()` |
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/TargetInfo/AArch64TargetInfo.cpp` | Registers the `aarch64movlite` target |
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/AArch64TargetMachine.cpp` | Binds `AArch64leTargetMachine` |
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/MCTargetDesc/AArch64MCTargetDesc.cpp` | Registers MC-layer components |
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/AArch64AsmPrinter.cpp` | Registers the asm printer |
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp` | Registers the asm parser |
+| `llvm-project-21.1.8/llvm/lib/Target/AArch64/Disassembler/AArch64Disassembler.cpp` | Registers the disassembler/symbolizer |
+| `llvm-project-21.1.8/llvm/lib/TargetParser/Triple.cpp` | Parses `aarch64movlite` as an AArch64 architecture |
 
-验收：
+Acceptance check:
 
 ```bash
 build-llvm/bin/llc --version | grep aarch64movlite
 ```
 
-期望能看到：
+Expected output includes:
 
 ```text
 aarch64movlite - AArch64MovLite (little endian)
 ```
 
-## 4. target-prep pass
+## 4. target-prep Pass
 
-pass 名称：
+Pass names:
 
-- 主名称：`aarch64-movlite-prepare`
-- 兼容 alias：`mov-only`
+- main name: `aarch64-movlite-prepare`
+- compatibility alias: `mov-only`
 
-实现位置：
+Implementation:
 
 - `src/pass/MovOnlyPass.cpp`
 - `src/pass/ArmLiteISA.h`
 
-### 4.1 算术 lowering
+### 4.1 Arithmetic Lowering
 
-只承诺 `-O0` IR，当前覆盖 i32：
+Only `-O0` IR is supported. Current i32 coverage:
 
 | IR | AArch64MovLite lowering |
 |----|-------------------------|
@@ -134,11 +140,11 @@ pass 名称：
 | `sdiv` | direct IR `sdiv` with zero-divisor guard |
 | `srem` | direct IR `srem` with zero-divisor guard |
 
-除法/取模保持旧 helper 语义：divisor 为 0 时返回 0。pass 用 `select(divisor == 0, 1, divisor)` 生成 safe divisor，再用结果 `select` 避免最终 binary 需要链接 `__mov_udiv/__mov_sdiv` 等 helper。
+Division and remainder keep the old helper semantics: if the divisor is zero, return 0. The pass emits `select(divisor == 0, 1, divisor)` to build a safe divisor, then uses another `select` for the final result so the final binary does not need `__mov_udiv`, `__mov_sdiv`, or related helpers.
 
-### 4.2 比较 lowering
+### 4.2 Comparison Lowering
 
-整数比较：
+Integer comparisons:
 
 | IR predicate | AArch64MovLite lowering |
 |--------------|-------------------------|
@@ -146,16 +152,16 @@ pass 名称：
 | unsigned compare | direct IR `icmp` |
 | signed compare | direct IR `icmp` |
 
-指针比较：
+Pointer comparisons:
 
 - pointer `eq` -> direct IR `icmp eq`
 - pointer `ne` -> direct IR `icmp ne`
-- ordered pointer compare 明确不支持
-- mixed pointer/integer compare 明确不支持
+- ordered pointer comparisons are explicitly unsupported
+- mixed pointer/integer comparisons are explicitly unsupported
 
-### 4.3 控制流 lowering
+### 4.3 Control-Flow Lowering
 
-ARM-Lite 控制流使用 per-function block table 与 block id：
+ARM-Lite control flow uses a per-function block table and block IDs:
 
 ```text
 unconditional br:
@@ -176,44 +182,44 @@ switch:
   inline asm br target
 ```
 
-`br` 与 `switch` 不再转为 `__arm_lite_*dispatch` runtime helper call，而是在 pass 生成的 IR 中展开为 AArch64 inline asm。PHI 会先通过 `DemotePHIToStack` 降到 stack slot，避免 CFG 改写后破坏 SSA。
+`br` and `switch` are no longer converted to `__arm_lite_*dispatch` runtime helper calls. The pass expands them into AArch64 inline asm in IR. PHI nodes are first lowered to stack slots with `DemotePHIToStack`, avoiding SSA breakage after CFG rewriting.
 
-### 4.4 Mach-O blockaddress 处理
+### 4.4 Mach-O blockaddress Handling
 
-Mach-O 上如果 pass 完全删除原 CFG edge，`blockaddress` 可能被 llc 降成无效的 `.quad 1`。v1 的处理方式是：
+On Mach-O, if the pass fully deletes original CFG edges, `blockaddress` may be lowered by llc into invalid `.quad 1` entries. v1 handles this as follows:
 
-1. pass 在 IR 中保留原始 `br`/`switch` terminator，稳定保留 CFG edge 和 block label；
-2. pass 在 terminator 前插入 side-effect inline asm，不把该 call 标记为 `noreturn`，也不删除原始 terminator；
-3. runner 检查 `.s` 中不得出现 `bl ___arm_lite_*dispatch` 或 unresolved `.quad 1`。
+1. Preserve the original `br`/`switch` terminator in IR to keep CFG edges and block labels stable.
+2. Insert side-effect inline asm before the terminator. The call is not marked `noreturn`, and the original terminator is not removed.
+3. The runner checks that generated `.s` does not contain `bl ___arm_lite_*dispatch` or unresolved `.quad 1`.
 
-因此 `.s` 中可能仍能看到保留 CFG edge 带来的 native fallback terminator，但用户控制流实际先执行 inline asm `br`。这是 v1 的工程折中。后续更干净的方向是让 block table label 生成不依赖原 CFG edge，或者在 backend/MC 层更直接地控制 label emission。
+As a result, generated `.s` may still show native fallback terminators from preserved CFG edges, but user control flow executes the inline-asm `br` first. This is a v1 engineering tradeoff. Cleaner future approaches include generating block-table labels without relying on original CFG edges, or controlling label emission more directly in the backend/MC layer.
 
-### 4.5 明确不支持
+### 4.5 Explicitly Unsupported
 
-pass 会对以下 IR 明确报错：
+The pass errors out for these IR features:
 
-- floating-point
-- vector
-- atomic
+- floating point
+- vectors
+- atomics
 - inline asm
-- function pointer / indirect call
-- ordered pointer compare
-- 需要完整 struct/union/bitfield ABI 语义的场景
+- function pointers / indirect calls
+- ordered pointer comparisons
+- scenarios requiring complete struct/union/bitfield ABI semantics
 
-## 5. runtime ABI
+## 5. Runtime ABI
 
-实现位置：
+Implementation:
 
 - `src/runtime/mov_stubs.c`
 - `src/runtime/mov_state.c`
 - `src/runtime/arm64_lite_runtime.S`
 - `src/runtime/CMakeLists.txt`
 
-### 5.1 helper ABI
+### 5.1 Helper ABI
 
-`mov_state.c` 单独提供 `__dispatch_target`，避免 AArch64MovLite 最终 binary 因 dispatch state 依赖而把 helper object 一起拉入。
+`mov_state.c` independently provides `__dispatch_target`, avoiding a dependency that would pull helper objects into the final AArch64MovLite binary.
 
-`mov_stubs.c` 仍保留兼容/fallback helper：
+`mov_stubs.c` still keeps compatibility/fallback helpers:
 
 ```text
 __mov_add
@@ -239,18 +245,18 @@ __mov_icmp_ptr_eq
 __mov_icmp_ptr_ne
 ```
 
-这些 helper 目前是 C 实现，属于 v1 runtime scaffolding，不要求自身 ARM-Lite 化。AArch64MovLite 主路径不再调用它们；runner 会检查最终 binary 不含 `__mov_*` helper 符号。
+These helpers are currently C implementations. They are v1 runtime scaffolding and are not required to be ARM-Lite themselves. The AArch64MovLite main path no longer calls them, and the runner checks that final binaries contain no `__mov_*` helper symbols.
 
-### 5.2 arm64 dispatch
+### 5.2 arm64 Dispatch
 
-当前 AArch64MovLite v1 生成的用户控制流不再调用 `__arm_lite_*dispatch`。pass 直接在 IR 中插入 AArch64 inline asm，展开原 `arm64_lite_runtime.S` 中的核心逻辑：
+The current AArch64MovLite v1 user control flow no longer calls `__arm_lite_*dispatch`. The pass inserts AArch64 inline asm directly in IR, expanding the core logic from `arm64_lite_runtime.S`:
 
-- 通过 Mach-O asm 符号 `___dispatch_target` 访问 C 全局 `__dispatch_target`；
-- 写入或读取 block id；
-- 从 per-function block table 读取目标 basic block；
-- 使用 `br` 跳转到目标地址。
+- access the C global `__dispatch_target` through the Mach-O asm symbol `___dispatch_target`;
+- write or read the block ID;
+- load the target basic block from the per-function block table;
+- branch to the target address with `br`.
 
-`arm64_lite_runtime.S` 仍保留以下强符号，作为 fallback/backcompat scaffolding：
+`arm64_lite_runtime.S` still keeps these strong symbols as fallback/backcompat scaffolding:
 
 ```text
 __arm_lite_dispatch_return
@@ -258,53 +264,53 @@ __arm_lite_cond_dispatch
 __arm_lite_switch_dispatch
 ```
 
-注意 Mach-O 下 C 符号需要三个下划线形式的汇编 label，例如 C 里的 `__dispatch_target` 对应 asm 中的 `___dispatch_target`。
+On Mach-O, C symbols require three leading underscores in assembly labels. For example, C `__dispatch_target` corresponds to asm `___dispatch_target`.
 
-此前遇到的问题是 static archive 优先抽取了 `mov_stubs.c.o` 里的 weak C fallback，导致 dispatch 以普通函数调用方式跳进基本块，破坏调用帧并触发 abort。当前修复：
+A previous issue was that the static archive preferred the weak C fallback in `mov_stubs.c.o`, so dispatch entered basic blocks through ordinary function-call mechanics, corrupted the call frame, and triggered abort. The current fix:
 
-- aarch64 构建默认不编译 C fallback dispatch；
-- arm64 dispatch 强符号保留给 fallback/backcompat；
-- 非-aarch64 或显式 `MOV_RUNTIME_FORCE_C_FALLBACK` 时才启用 C fallback。
+- aarch64 builds do not compile the C fallback dispatch by default;
+- arm64 dispatch strong symbols remain available for fallback/backcompat;
+- C fallback is enabled only for non-aarch64 or explicit `MOV_RUNTIME_FORCE_C_FALLBACK`.
 
-## 6. 测试与执行比对
+## 6. Testing and Execution Comparison
 
-### 6.1 basic C suite
+### 6.1 basic C Suite
 
-位置：
+Location:
 
 - `tests/cases/basic_c/int_arith.c`
 - `tests/cases/basic_c/control_switch_recursion.c`
 - `tests/cases/basic_c/memory_io_heap.c`
 - `tests/cases/basic_c/memory_io_heap.stdin`
 
-覆盖点：
+Coverage:
 
 - signed/unsigned int
 - `sdiv/srem/udiv/urem`
 - if/for/while
 - break/continue
 - switch
-- 普通函数
-- 递归
-- 局部/全局变量
-- char/int 数组
-- 指针解引用
-- 指针加减
-- 字符串字面量
+- normal functions
+- recursion
+- local/global variables
+- char/int arrays
+- pointer dereference
+- pointer arithmetic
+- string literals
 - malloc/free
 - printf/getchar
 
-runner：
+Runner:
 
 - `tests/run_basic_c_tests.py`
 
-命令：
+Command:
 
 ```bash
 LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic-inline-dispatch
 ```
 
-当前结果：
+Current result:
 
 ```text
 PASS control_switch_recursion
@@ -312,13 +318,13 @@ PASS int_arith
 PASS memory_io_heap
 ```
 
-### 6.2 movfuscator validation runner
+### 6.2 movfuscator Validation Runner
 
-runner：
+Runner:
 
 - `tests/run_movfuscator_tests.py`
 
-arm64 目标下该 runner 会走：
+For the arm64 target, this runner uses:
 
 ```text
 clang -O0 -S -emit-llvm
@@ -327,16 +333,16 @@ llc -march=aarch64movlite -mtriple=aarch64movlite-apple-macosx
 clang -target arm64-apple-macosx link runtime
 ```
 
-并比较 stdout 与 exit code。
+It compares stdout and exit code.
 
-命令：
+Command:
 
 ```bash
 MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
   python3 tests/run_movfuscator_tests.py -o artifacts/movf-inline-dispatch hello prime arithmetic
 ```
 
-当前结果：
+Current result:
 
 ```text
 PASS hello
@@ -346,23 +352,23 @@ PASS arithmetic
 
 ### 6.3 pytest
 
-命令：
+Command:
 
 ```bash
 python3 -m pytest tests/ -v
 ```
 
-当前结果：
+Current result:
 
 ```text
 8 passed
 ```
 
-其中 Unicorn 示例测试已适配 Unicorn 2.x：最小执行用例只执行 `mov` 指令，不再依赖未设置返回地址的 `ret` / `bx lr`。
+The Unicorn example tests have been adapted for Unicorn 2.x. Minimal execution cases now execute only `mov` instructions and no longer rely on `ret` / `bx lr` without an initialized return address.
 
-## 7. 构建命令
+## 7. Build Commands
 
-完整构建：
+Full build:
 
 ```bash
 cmake -S llvm-project-21.1.8/llvm -B build-llvm -G Ninja \
@@ -373,7 +379,7 @@ cmake -S src -B build -G Ninja -DLLVM_DIR=$PWD/build-llvm/lib/cmake/llvm
 ninja -C build
 ```
 
-产物：
+Artifacts:
 
 ```text
 build-llvm/bin/clang
@@ -383,9 +389,9 @@ build/pass/MovOnlyPass.so
 build/runtime/libmov_runtime_stubs.a
 ```
 
-## 8. 生成产物示例
+## 8. Generated Artifact Examples
 
-basic C suite 产物：
+basic C suite artifacts:
 
 ```text
 artifacts/basic-inline-dispatch/int_arith/int_arith_ref
@@ -396,7 +402,7 @@ artifacts/basic-inline-dispatch/memory_io_heap/memory_io_heap_ref
 artifacts/basic-inline-dispatch/memory_io_heap/memory_io_heap_movlite
 ```
 
-movfuscator validation 产物：
+movfuscator validation artifacts:
 
 ```text
 artifacts/movf-inline-dispatch/hello/hello_ref
@@ -407,7 +413,7 @@ artifacts/movf-inline-dispatch/arithmetic/arithmetic_ref
 artifacts/movf-inline-dispatch/arithmetic/arithmetic_mov
 ```
 
-同目录通常还保留：
+The same directories usually also keep:
 
 ```text
 *.ll
@@ -417,35 +423,35 @@ artifacts/movf-inline-dispatch/arithmetic/arithmetic_mov
 stdout capture
 ```
 
-## 9. 当前边界
+## 9. Current Boundary
 
-已经完成：
+Completed:
 
-- `aarch64movlite` target 可被 `llc` 识别；
-- `aarch64-movlite-prepare` pass 可完成基础 C 子集 lowering；
-- AArch64 用户控制流位置已从 `__arm_lite_*dispatch` runtime call 改为 inline asm 展开；
-- AArch64 算术/比较位置已从 `__mov_*` helper call 改为 direct IR 展开；
-- `.s -> clang link -> native arm64 executable` 路径跑通；
-- basic C suite 全部通过双轨执行比对；
-- `hello/prime/arithmetic` 全部通过双轨执行比对；
-- runner 会检查残留 dispatch helper call、unresolved block table entry 与最终 binary 中的 `__mov_*` helper 符号。
+- `aarch64movlite` target is recognized by `llc`;
+- `aarch64-movlite-prepare` can lower the basic C subset;
+- AArch64 user-control-flow sites have moved from `__arm_lite_*dispatch` runtime calls to inline-asm expansion;
+- AArch64 arithmetic/comparison sites have moved from `__mov_*` helper calls to direct IR expansion;
+- the `.s -> clang link -> native arm64 executable` path works;
+- the full basic C suite passes dual-path execution comparison;
+- `hello`, `prime`, and `arithmetic` pass dual-path execution comparison;
+- the runner checks for remaining dispatch helper calls, unresolved block-table entries, and `__mov_*` helper symbols in final binaries.
 
-仍未完成或属于后续阶段：
+Not complete or later-stage:
 
-- runtime/helper 自身不是 ARM-Lite/pure-mov；
-- v1 仍不是严格 pure-mov 后端；runtime/helper/libc/ABI scaffolding 仍是豁免范围；
-- AArch64MovLite target 当前复用 AArch64 backend，没有自定义 SelectionDAG/GlobalISel lowering；
-- `llc -filetype=obj` 只是阶段性尝试，不是 v1 硬路径；
-- `-O0` 是唯一承诺路径；`-O2`/`-O3` 不作为混淆或语义正确性验收；
-- 不支持 float、vector、atomic、inline asm、function pointer、复杂 ABI 场景；
-- ARM32 仅保留设计兼容，未作为 v1 硬验收。
+- runtime/helpers themselves are not ARM-Lite/pure-mov;
+- v1 is still not a strict pure-mov backend; runtime/helper/libc/ABI scaffolding remains exempt;
+- AArch64MovLite currently reuses the AArch64 backend and has no custom SelectionDAG/GlobalISel lowering;
+- `llc -filetype=obj` is only a staged experiment, not the hard v1 path;
+- `-O0` is the only committed path; `-O2`/`-O3` are not accepted for obfuscation or semantic correctness;
+- float, vector, atomic, inline asm, function pointer, and complex ABI cases are unsupported;
+- ARM32 remains design-compatible only and is not a hard v1 acceptance target.
 
-## 10. 后续建议
+## 10. Recommended Next Steps
 
-优先级建议：
+Suggested priority:
 
-1. 设计 block table label emission，避免依赖保留 IR CFG edge。
-2. 将当前 direct IR 算术/比较逐步替换为 ARM-Lite 查表/数据传送实现。
-3. 明确 instruction allowlist 的边界：用户语义、ABI scaffolding、runtime、libc 分别检查。
-4. 扩展 basic C suite：多参数函数、更多 pointer case、嵌套 switch、数组边界、递归深度。
-5. 评估 `llc -filetype=obj` 作为正式路径需要补齐的 MC/Mach-O 细节。
+1. Design block-table label emission that does not depend on preserving IR CFG edges.
+2. Gradually replace current direct IR arithmetic/comparison with ARM-Lite table/data-transfer implementations.
+3. Define instruction allowlist boundaries separately for user semantics, ABI scaffolding, runtime, and libc.
+4. Extend the basic C suite with multi-argument functions, more pointer cases, nested switches, array-boundary cases, and deeper recursion.
+5. Evaluate the MC/Mach-O details required to make `llc -filetype=obj` an official path.
