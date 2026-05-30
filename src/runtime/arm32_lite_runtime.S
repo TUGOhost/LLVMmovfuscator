@@ -1,6 +1,6 @@
 // ARM32 arm-lite 运行时 — 调度循环实现
 // 设计见 docs/DESIGN.md 第 8.7 节
-// __dispatch_target 由 mov_stubs.c 定义
+// __dispatch_target 由 mov_state.c 定义
 
 #if defined(__arm__) && !defined(__aarch64__)
 

@@ -2,7 +2,7 @@
 
 ## 1. 目标
 
-借助 **LLVM** 实现 [M/o/Vfuscator](https://github.com/xoreaxeaxeax/movfuscator) 思路的 mov-style 混淆能力。当前工程主线已经转向 ARM：在 Apple Silicon macOS 上实现 **AArch64MovLite**，把 C 程序中的用户语义算术、比较、控制流降到 ARM-Lite helper/dispatch，再输出可原生运行的 arm64 Mach-O 可执行文件。
+借助 **LLVM** 实现 [M/o/Vfuscator](https://github.com/xoreaxeaxeax/movfuscator) 思路的 mov-style 混淆能力。当前工程主线已经转向 ARM：在 Apple Silicon macOS 上实现 **AArch64MovLite**，把 C 程序中的用户语义算术/比较直接展开，把控制流降到 ARM-Lite dispatch，再输出可原生运行的 arm64 Mach-O 可执行文件。
 
 历史 x86 目标仍作为参考背景：原版 M/o/Vfuscator 证明了 “mov is Turing-complete”，本仓库中的 `movfuscator/` 子树继续作为参考实现和 validation case 来源。但在 ARM 语境中，“mov-only” 指受限数据传送模型（MOV/LDR/STR families + 当前 dispatch scaffolding），不是字面 x86 `mov`。
 
@@ -82,7 +82,7 @@
 
 - **阶段 1（MVP）**
   - 采用 **方案 B 或 D**：
-    - B：IR Pass 把简单运算和分支变成对 `@__mov_*` 的调用，提供一个小型 mov-only 运行时库（可先用手写 asm 或从原版 movfuscator 生成）。
+    - B：IR Pass 初期可把简单运算和分支变成对 `@__mov_*` 的调用，提供一个小型 mov-only 运行时库；当前 AArch64MovLite 已先把算术/比较 helper call 消掉，保留 runtime helper 作为兼容/fallback scaffold。
     - D：写一个“IR → mov-only asm”的生成器，直接调用原版风格的 `alu_*`/`jmp_*` 逻辑（可把 movfuscator.c 中关键函数抽成 C++ 或脚本可调用的接口），输出 .s，与现有 crt/数据表链接。
   - 目标：能对“整数加减、比较、条件分支、简单函数调用”的 C 程序，生成可运行且仅含 mov（或 mov + 约定的一条 jmp）的可执行文件。
 
@@ -272,23 +272,23 @@ v1 只承诺 `-O0` LLVM IR，转换范围如下：
 
 | IR | v1 lowering |
 |----|-------------|
-| i32 `add/sub/mul` | `__mov_add/__mov_sub/__mov_mul` |
-| i32 `sdiv/srem/udiv/urem` | `__mov_sdiv/__mov_srem/__mov_udiv/__mov_urem` |
-| signed/unsigned integer `icmp` | `__mov_icmp_*` |
-| pointer `eq/ne` | `__mov_icmp_ptr_eq/__mov_icmp_ptr_ne` |
-| `br` | `__arm_lite_dispatch_return` / `__arm_lite_cond_dispatch` |
-| `switch` | `__arm_lite_switch_dispatch` |
+| i32 `add/sub/mul` | AArch64MovLite 直接展开为 IR 算术 |
+| i32 `sdiv/srem/udiv/urem` | AArch64MovLite 直接展开为带 zero-divisor guard 的 IR 算术 |
+| signed/unsigned integer `icmp` | AArch64MovLite 直接展开为 IR `icmp` |
+| pointer `eq/ne` | AArch64MovLite 直接展开为 IR `icmp` |
+| `br` | AArch64MovLite inline asm block-id dispatch |
+| `switch` | AArch64MovLite inline asm block-id dispatch |
 
 `br`/`switch` lowering 使用 per-function block table 和 block id。Mach-O 上如果完全删除 CFG edge，`blockaddress` 可能退化为 `.quad 1`；因此 pass 保留 IR CFG edge 以稳定生成 label，runner 在 llc 输出后删除紧跟 dispatch call 的 native fallback branch，并检查 block table 不含 unresolved `.quad 1`。
 
 ### 9.3 runtime ABI
 
-`src/runtime/mov_stubs.c` 提供 helper ABI：
+`src/runtime/mov_state.c` 提供独立的 dispatch state；`src/runtime/mov_stubs.c` 保留兼容/fallback helper ABI：
 
 - 算术：`__mov_add/__mov_sub/__mov_mul/__mov_udiv/__mov_urem/__mov_sdiv/__mov_srem`
 - 比较：`__mov_icmp_eq/ne/ugt/uge/ult/ule/sgt/sge/slt/sle`
 - 指针等值：`__mov_icmp_ptr_eq/__mov_icmp_ptr_ne`
-- dispatch state：`__dispatch_target`
+- dispatch state：`__dispatch_target`（由 `mov_state.c` 提供，避免 AArch64MovLite 主路径拉入 helper object）
 
 Apple Silicon arm64 使用 `src/runtime/arm64_lite_runtime.S` 中的强符号：
 

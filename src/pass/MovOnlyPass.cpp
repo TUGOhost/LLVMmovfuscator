@@ -1,5 +1,5 @@
-// MovOnlyPass — 将 IR 中的整数运算与分支替换为对 @__mov_* 运行时函数的调用（方案 B）
-// ARM 目标使用 arm-lite 调度循环模型，设计见仓库顶层 docs/DESIGN.md
+// MovOnlyPass — x86 兼容路径保留 @__mov_* helper；ARM 目标直接展开算术/比较并使用 arm-lite 调度循环模型
+// 设计见仓库顶层 docs/DESIGN.md
 
 #include "ArmLiteISA.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -505,6 +505,36 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
               L = Builder.CreateIntCast(L, I32, true);
               R = Builder.CreateIntCast(R, I32, true);
             }
+            if (UseArmLite) {
+              Value *Result = nullptr;
+              switch (BO->getOpcode()) {
+              case Instruction::Add:
+              case Instruction::Sub:
+              case Instruction::Mul:
+                Result = Builder.CreateBinOp(BO->getOpcode(), L, R);
+                break;
+              case Instruction::UDiv:
+              case Instruction::URem:
+              case Instruction::SDiv:
+              case Instruction::SRem: {
+                Value *Zero = ConstantInt::get(I32, 0);
+                Value *One = ConstantInt::get(I32, 1);
+                Value *DivisorIsZero = Builder.CreateICmpEQ(R, Zero);
+                Value *SafeDivisor = Builder.CreateSelect(DivisorIsZero, One, R);
+                Value *Raw = Builder.CreateBinOp(BO->getOpcode(), L, SafeDivisor);
+                Result = Builder.CreateSelect(DivisorIsZero, Zero, Raw);
+                break;
+              }
+              default:
+                break;
+              }
+              if (Result) {
+                BO->replaceAllUsesWith(Result);
+                BO->eraseFromParent();
+                Changed = true;
+              }
+              continue;
+            }
             Function *Callee = nullptr;
             switch (BO->getOpcode()) {
             case Instruction::Add:  Callee = getOrDeclareMovAdd(M);  break;
@@ -532,6 +562,21 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
             if (L->getType()->isPointerTy() || R->getType()->isPointerTy()) {
               if (!L->getType()->isPointerTy() || !R->getType()->isPointerTy())
                 failUnsupported(I, "mixed pointer/integer comparisons are outside v1");
+              if (UseArmLite) {
+                switch (IC->getPredicate()) {
+                case CmpInst::ICMP_EQ:
+                case CmpInst::ICMP_NE: {
+                  Value *Cond = Builder.CreateICmp(IC->getPredicate(), L, R);
+                  IC->replaceAllUsesWith(Cond);
+                  IC->eraseFromParent();
+                  Changed = true;
+                  break;
+                }
+                default:
+                  failUnsupported(I, "ordered pointer comparisons are outside v1");
+                }
+                continue;
+              }
               Function *Callee = getOrDeclareMovPtrIcmp(M, IC->getPredicate());
               if (!Callee)
                 failUnsupported(I, "ordered pointer comparisons are outside v1");
@@ -542,13 +587,20 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
               Changed = true;
               continue;
             }
-            Function *Callee = getOrDeclareMovIcmp(M, IC->getPredicate());
-            if (!Callee)
-              continue;
             if (L->getType() != I32 || R->getType() != I32) {
               L = Builder.CreateIntCast(L, I32, IC->isSigned());
               R = Builder.CreateIntCast(R, I32, IC->isSigned());
             }
+            if (UseArmLite) {
+              Value *Cond = Builder.CreateICmp(IC->getPredicate(), L, R);
+              IC->replaceAllUsesWith(Cond);
+              IC->eraseFromParent();
+              Changed = true;
+              continue;
+            }
+            Function *Callee = getOrDeclareMovIcmp(M, IC->getPredicate());
+            if (!Callee)
+              continue;
             Value *Call = Builder.CreateCall(Callee, {L, R});
             Value *Cond = Builder.CreateICmpNE(Call, ConstantInt::get(I32, 0));
             IC->replaceAllUsesWith(Cond);

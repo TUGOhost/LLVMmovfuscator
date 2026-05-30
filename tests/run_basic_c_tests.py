@@ -13,6 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from movlite_asm_verifier import CORE_BEGIN, CORE_END, check_movlite_asm_path
+from movlite_symbol_check import (
+    check_no_mov_helper_symbols,
+    check_no_mov_helper_symbols_from_nm,
+)
 from run_movfuscator_tests import get_build_dir, get_clang_include_args, get_llvm_bin
 
 
@@ -236,6 +240,9 @@ def _test_one_case_in_dir(
     )
     if not ok:
       return False, f"movlite link failed: {out}{err}"
+    ok_check, check_msg = check_no_mov_helper_symbols(mov_bin, llvm_bin=clang.parent)
+    if not ok_check:
+      return False, f"movlite binary check failed: {check_msg}"
 
     ref = run_executable(ref_bin, work, stdin, args)
     mov = run_executable(mov_bin, work, stdin, args)

@@ -34,13 +34,13 @@ Clang frontend
   生成 -O0 LLVM IR
 
 MovOnlyPass / aarch64-movlite-prepare
-  把用户语义中的 i32 算术、比较降到 helper，把 br/switch 降到 inline asm block-id dispatch
+  把用户语义中的 i32 算术/比较直接展开，把 br/switch 降到 inline asm block-id dispatch
 
 AArch64MovLite LLVM target
   复用 AArch64 backend 输出 arm64 汇编，使 llc 能识别独立 target/triple
 
 runtime / libc boundary
-  __mov_* helper 负责算术/比较语义；libc、ABI、栈帧、call/return 属于 v1 豁免范围
+  保留 __mov_* 兼容 helper 与 dispatch state；libc、ABI、栈帧、call/return 属于 v1 豁免范围
 ```
 
 ARM 语境下的 “mov” 指 ARM-Lite / data-transfer-style 约束，不是字面 x86 `mov`。v1 允许 runtime、libc 边界、函数 ABI scaffolding、栈帧、call/return、符号取址使用原生 AArch64 指令。
@@ -58,7 +58,7 @@ ARM 语境下的 “mov” 指 ARM-Lite / data-transfer-style 约束，不是字
 - **受限 virtual memory**：v1 地址语义是 `object_id + ByteOff`，只覆盖 compiler-created locals/globals/simple arrays；任意 native pointer dereference 仍不属于 strict v1。
 - **外部调用**：strict v1 不支持普通 call；engineering stub 使用 `request_valid/request_done/return_block` single-shot handshake，避免同一个 source-level call 被多轮 sweep 重复执行。
 
-这些语义有独立单元测试覆盖；当前 pass 仍保留 helper-call scaffold，后续任务应逐步把 helper lowering 替换为该 substrate 所描述的 mov-like IR。
+这些语义有独立单元测试覆盖；当前 pass 已先把 AArch64MovLite 算术/比较 helper call 消掉，后续任务应继续把直接展开的 native IR 替换为该 substrate 所描述的 mov-like IR。
 
 ### 2.2 strict core verifier
 
@@ -124,30 +124,32 @@ pass 名称：
 
 只承诺 `-O0` IR，当前覆盖 i32：
 
-| IR | helper |
-|----|--------|
-| `add` | `__mov_add` |
-| `sub` | `__mov_sub` |
-| `mul` | `__mov_mul` |
-| `udiv` | `__mov_udiv` |
-| `urem` | `__mov_urem` |
-| `sdiv` | `__mov_sdiv` |
-| `srem` | `__mov_srem` |
+| IR | AArch64MovLite lowering |
+|----|-------------------------|
+| `add` | direct IR `add` |
+| `sub` | direct IR `sub` |
+| `mul` | direct IR `mul` |
+| `udiv` | direct IR `udiv` with zero-divisor guard |
+| `urem` | direct IR `urem` with zero-divisor guard |
+| `sdiv` | direct IR `sdiv` with zero-divisor guard |
+| `srem` | direct IR `srem` with zero-divisor guard |
+
+除法/取模保持旧 helper 语义：divisor 为 0 时返回 0。pass 用 `select(divisor == 0, 1, divisor)` 生成 safe divisor，再用结果 `select` 避免最终 binary 需要链接 `__mov_udiv/__mov_sdiv` 等 helper。
 
 ### 4.2 比较 lowering
 
 整数比较：
 
-| IR predicate | helper |
-|--------------|--------|
-| `eq/ne` | `__mov_icmp_eq` / `__mov_icmp_ne` |
-| unsigned compare | `__mov_icmp_ugt/uge/ult/ule` |
-| signed compare | `__mov_icmp_sgt/sge/slt/sle` |
+| IR predicate | AArch64MovLite lowering |
+|--------------|-------------------------|
+| `eq/ne` | direct IR `icmp` |
+| unsigned compare | direct IR `icmp` |
+| signed compare | direct IR `icmp` |
 
 指针比较：
 
-- pointer `eq` -> `__mov_icmp_ptr_eq`
-- pointer `ne` -> `__mov_icmp_ptr_ne`
+- pointer `eq` -> direct IR `icmp eq`
+- pointer `ne` -> direct IR `icmp ne`
 - ordered pointer compare 明确不支持
 - mixed pointer/integer compare 明确不支持
 
@@ -203,12 +205,15 @@ pass 会对以下 IR 明确报错：
 实现位置：
 
 - `src/runtime/mov_stubs.c`
+- `src/runtime/mov_state.c`
 - `src/runtime/arm64_lite_runtime.S`
 - `src/runtime/CMakeLists.txt`
 
 ### 5.1 helper ABI
 
-`mov_stubs.c` 提供当前 v1 helper：
+`mov_state.c` 单独提供 `__dispatch_target`，避免 AArch64MovLite 最终 binary 因 dispatch state 依赖而把 helper object 一起拉入。
+
+`mov_stubs.c` 仍保留兼容/fallback helper：
 
 ```text
 __mov_add
@@ -234,7 +239,7 @@ __mov_icmp_ptr_eq
 __mov_icmp_ptr_ne
 ```
 
-这些 helper 目前是 C 实现，属于 v1 runtime scaffolding，不要求自身 ARM-Lite 化。
+这些 helper 目前是 C 实现，属于 v1 runtime scaffolding，不要求自身 ARM-Lite 化。AArch64MovLite 主路径不再调用它们；runner 会检查最终 binary 不含 `__mov_*` helper 符号。
 
 ### 5.2 arm64 dispatch
 
@@ -419,14 +424,15 @@ stdout capture
 - `aarch64movlite` target 可被 `llc` 识别；
 - `aarch64-movlite-prepare` pass 可完成基础 C 子集 lowering；
 - AArch64 用户控制流位置已从 `__arm_lite_*dispatch` runtime call 改为 inline asm 展开；
+- AArch64 算术/比较位置已从 `__mov_*` helper call 改为 direct IR 展开；
 - `.s -> clang link -> native arm64 executable` 路径跑通；
 - basic C suite 全部通过双轨执行比对；
 - `hello/prime/arithmetic` 全部通过双轨执行比对；
-- runner 会检查残留 dispatch helper call 与 unresolved block table entry。
+- runner 会检查残留 dispatch helper call、unresolved block table entry 与最终 binary 中的 `__mov_*` helper 符号。
 
 仍未完成或属于后续阶段：
 
-- helper/runtime 自身不是 ARM-Lite/pure-mov；
+- runtime/helper 自身不是 ARM-Lite/pure-mov；
 - v1 仍不是严格 pure-mov 后端；runtime/helper/libc/ABI scaffolding 仍是豁免范围；
 - AArch64MovLite target 当前复用 AArch64 backend，没有自定义 SelectionDAG/GlobalISel lowering；
 - `llc -filetype=obj` 只是阶段性尝试，不是 v1 硬路径；
@@ -439,7 +445,7 @@ stdout capture
 优先级建议：
 
 1. 设计 block table label emission，避免依赖保留 IR CFG edge。
-2. 将 `__mov_*` helper 逐步替换为 ARM-Lite 查表/数据传送实现。
+2. 将当前 direct IR 算术/比较逐步替换为 ARM-Lite 查表/数据传送实现。
 3. 明确 instruction allowlist 的边界：用户语义、ABI scaffolding、runtime、libc 分别检查。
 4. 扩展 basic C suite：多参数函数、更多 pointer case、嵌套 switch、数组边界、递归深度。
 5. 评估 `llc -filetype=obj` 作为正式路径需要补齐的 MC/Mach-O 细节。

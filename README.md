@@ -1,6 +1,6 @@
 # LLVMmovfuscator
 
-用 **LLVM** 实现 ARM 平台的 mov-style / data-transfer-style 混淆原型。当前主线是 Apple Silicon 上的 **AArch64MovLite**：用户语义中的 i32 算术、比较和控制流先在 LLVM IR 中降到 `__mov_*` helper 与 block-id dispatch，再通过隔离的 experimental LLVM target 输出 AArch64 汇编并链接运行。
+用 **LLVM** 实现 ARM 平台的 mov-style / data-transfer-style 混淆原型。当前主线是 Apple Silicon 上的 **AArch64MovLite**：用户语义中的 i32 算术/比较在 LLVM IR 中直接展开，控制流降到 block-id dispatch，再通过隔离的 experimental LLVM target 输出 AArch64 汇编并链接运行。
 
 这里的 “mov” 在 ARM 语境下不是字面 x86 `mov`，而是受限的 ARM-Lite 模型：用户语义尽量收敛到 `MOV`/`LDR`/`STR` 风格的数据传送和 runtime helper；libc 调用、函数 ABI、栈帧、call/return、符号取址和 runtime dispatch 桩允许使用原生 AArch64 指令。
 
@@ -19,7 +19,7 @@
 ## 目标
 
 - **v1 功能**：在 `-O0` LLVM IR 上覆盖基础 ANSI C 子集，包括 32-bit signed/unsigned int 算术、比较、if/for/while、break/continue、switch、普通函数、递归、局部/全局变量、数组、指针解引用、malloc/free 与 printf/puts/putchar/getchar 等 libc 边界。
-- **v1 实现方式**：`aarch64-movlite-prepare` pass 将用户语义算术/比较/分支降到 helper 与 ARM-Lite dispatch；`llc -march=aarch64movlite` 输出 `.s`，再由系统 clang/assembler 链接为 arm64 Mach-O 可执行文件。
+- **v1 实现方式**：`aarch64-movlite-prepare` pass 将用户语义算术/比较直接展开，将分支降到 ARM-Lite dispatch；`llc -march=aarch64movlite` 输出 `.s`，再由系统 clang/assembler 链接为 arm64 Mach-O 可执行文件。AArch64MovLite runner 会检查最终 binary 不含 `__mov_*` helper 符号。
 - **多架构目标**：当前硬验收是 Apple Silicon macOS arm64；ARM32 保留设计兼容，x86 M/o/Vfuscator 子树作为参考实现和 validation case 来源。
 
 ## 快速开始

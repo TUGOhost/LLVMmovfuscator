@@ -2,6 +2,7 @@
 # ARM 目标额外链接 arm-lite 调度汇编
 
 add_library(mov_runtime_stubs STATIC
+  mov_state.c
   mov_stubs.c
   movlite_semantics.c
 )

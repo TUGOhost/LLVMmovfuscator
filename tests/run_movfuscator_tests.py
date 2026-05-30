@@ -32,6 +32,10 @@ import sys
 import tempfile
 
 from movlite_asm_verifier import CORE_BEGIN, CORE_END, check_movlite_asm_path
+from movlite_symbol_check import (
+    check_no_mov_helper_symbols,
+    check_no_mov_helper_symbols_from_nm,
+)
 
 # 仓库根与 tests 目录
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -122,13 +126,18 @@ def need_x86_64_runtime(target: str, stubs_path: str) -> bool:
 def build_x86_64_runtime(build_dir: str, output_dir: str) -> str | None:
     """在 output_dir 下用 -arch x86_64 编译 runtime，返回 libmov_runtime_stubs.a 路径，失败返回 None。"""
     src_runtime = os.path.join(REPO_ROOT, "src", "runtime", "mov_stubs.c")
-    if not os.path.isfile(src_runtime):
+    src_state = os.path.join(REPO_ROOT, "src", "runtime", "mov_state.c")
+    if not os.path.isfile(src_runtime) or not os.path.isfile(src_state):
         return None
     rt_dir = os.path.join(output_dir, "_x86_64_runtime")
     os.makedirs(rt_dir, exist_ok=True)
     obj = os.path.join(rt_dir, "mov_stubs.c.o")
+    obj_state = os.path.join(rt_dir, "mov_state.c.o")
     lib = os.path.join(rt_dir, "libmov_runtime_stubs.a")
-    clang_cmd = ["clang", "-arch", "x86_64", "-c", src_runtime, "-o", obj]
+    clang_cmds = [
+        ["clang", "-arch", "x86_64", "-c", src_runtime, "-o", obj],
+        ["clang", "-arch", "x86_64", "-c", src_state, "-o", obj_state],
+    ]
     if sys.platform == "darwin":
         try:
             r = subprocess.run(
@@ -138,13 +147,15 @@ def build_x86_64_runtime(build_dir: str, output_dir: str) -> str | None:
                 timeout=5,
             )
             if r.returncode == 0 and r.stdout.strip():
-                clang_cmd.extend(["-isysroot", r.stdout.strip()])
+                for clang_cmd in clang_cmds:
+                    clang_cmd.extend(["-isysroot", r.stdout.strip()])
         except (FileNotFoundError, subprocess.TimeoutExpired):
             pass
-    ok, _, err = run_cmd(clang_cmd, cwd=rt_dir)
-    if not ok:
-        return None
-    ok, _, _ = run_cmd(["ar", "rcs", lib, obj], cwd=rt_dir)
+    for clang_cmd in clang_cmds:
+        ok, _, _ = run_cmd(clang_cmd, cwd=rt_dir)
+        if not ok:
+            return None
+    ok, _, _ = run_cmd(["ar", "rcs", lib, obj_state, obj], cwd=rt_dir)
     return lib if ok and os.path.isfile(lib) else None
 
 
@@ -174,18 +185,23 @@ def need_arm_runtime(target: str, stubs_path: str) -> bool:
 def build_arm_runtime(output_dir: str, arch: str, target_triple: str) -> str | None:
     """为指定 ARM 架构交叉编译 runtime。arch: arm64 或 arm32。"""
     src_c = os.path.join(REPO_ROOT, "src", "runtime", "mov_stubs.c")
+    src_state = os.path.join(REPO_ROOT, "src", "runtime", "mov_state.c")
     if arch == "arm64":
         src_asm = os.path.join(REPO_ROOT, "src", "runtime", "arm64_lite_runtime.S")
     else:
         src_asm = os.path.join(REPO_ROOT, "src", "runtime", "arm32_lite_runtime.S")
-    if not os.path.isfile(src_c):
+    if not os.path.isfile(src_c) or not os.path.isfile(src_state):
         return None
     rt_dir = os.path.join(output_dir, f"_arm_{arch}_runtime")
     os.makedirs(rt_dir, exist_ok=True)
     obj_c = os.path.join(rt_dir, "mov_stubs.o")
+    obj_state = os.path.join(rt_dir, "mov_state.o")
     obj_asm = os.path.join(rt_dir, "arm_lite.o")
     lib = os.path.join(rt_dir, "libmov_runtime_stubs.a")
-    clang_cmd = ["clang", "-target", target_triple, "-c", src_c, "-o", obj_c]
+    clang_cmds = [
+        ["clang", "-target", target_triple, "-c", src_c, "-o", obj_c],
+        ["clang", "-target", target_triple, "-c", src_state, "-o", obj_state],
+    ]
     if sys.platform == "darwin":
         try:
             r = subprocess.run(
@@ -195,13 +211,15 @@ def build_arm_runtime(output_dir: str, arch: str, target_triple: str) -> str | N
                 timeout=5,
             )
             if r.returncode == 0 and r.stdout.strip():
-                clang_cmd.extend(["-isysroot", r.stdout.strip()])
+                for clang_cmd in clang_cmds:
+                    clang_cmd.extend(["-isysroot", r.stdout.strip()])
         except (FileNotFoundError, subprocess.TimeoutExpired):
             pass
-    ok, _, _ = run_cmd(clang_cmd, cwd=rt_dir)
-    if not ok:
-        return None
-    objs = [obj_c]
+    for clang_cmd in clang_cmds:
+        ok, _, _ = run_cmd(clang_cmd, cwd=rt_dir)
+        if not ok:
+            return None
+    objs = [obj_state, obj_c]
     if os.path.isfile(src_asm):
         asm_cmd = ["clang", "-target", target_triple, "-c", src_asm, "-o", obj_asm]
         if sys.platform == "darwin":
@@ -469,6 +487,9 @@ def _run_test_in_dir(
         )
         if not ok:
             return False, f"clang asm link failed: {out}{err}"
+        ok_check, check_msg = check_no_mov_helper_symbols(bin_mov, llvm_bin=os.path.dirname(clang))
+        if not ok_check:
+            return False, f"movlite binary check failed: {check_msg}"
     else:
         ok, out, err = run_cmd(
             [clang, ir_mov, stubs, "-o", bin_mov, "-O0"] + target_args + extra_cflags,

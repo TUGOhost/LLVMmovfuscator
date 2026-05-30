@@ -64,3 +64,23 @@ def test_movlite_asm_check_rejects_dispatch_helper_calls(tmp_path):
     ok, msg = movf.check_movlite_asm(str(asm))
     assert not ok
     assert "dispatch helper call remains" in msg
+
+
+def test_movlite_binary_check_rejects_linked_mov_helper_symbols():
+    basic = load_runner_module("run_basic_c_tests")
+    movf = load_runner_module("run_movfuscator_tests")
+    nm_output = "\n".join(
+        [
+            "0000000100003f00 T ___mov_icmp_eq",
+            "0000000100003f10 T ___dispatch_target",
+            "0000000100003f20 T _main",
+        ]
+    )
+
+    ok, msg = basic.check_no_mov_helper_symbols_from_nm(nm_output, "case_movlite")
+    assert not ok
+    assert "__mov_icmp_eq" in msg
+
+    ok, msg = movf.check_no_mov_helper_symbols_from_nm(nm_output, "case_mov")
+    assert not ok
+    assert "__mov_icmp_eq" in msg
