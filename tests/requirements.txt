@@ -1,0 +1,3 @@
+# Unicorn Engine: CPU emulator for testing without real hardware.
+# Supports x86/x86_64, ARM32, ARM64. Install with: pip install -r requirements.txt
+unicorn>=2.0.0
