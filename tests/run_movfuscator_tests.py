@@ -13,13 +13,16 @@
 
 用法：
   python3 tests/run_movfuscator_tests.py [选项] [用例名...]
-  用例名可为 hello、prime、e 等（对应 validation/<名>.c）；不传则运行默认列表。
+  用例名可为 hello、prime、arithmetic、crc32、hanoi 等（对应 validation/<名>.c）；
+  不传则运行默认列表。TARGET 为 arm64/aarch64 时默认列表为
+  hello、prime、arithmetic、crc32、hanoi；其它目标保持 hello。
+  ARM64 下 crc32 当前为预期失败：v1 不支持 ordered pointer compare。
 
 选项：
   -o DIR, --output-dir DIR  将每个用例的编译产物写入 DIR/<用例名>/，不删除，便于查看 .ll、可执行文件等。
 示例：
   python3 tests/run_movfuscator_tests.py -o ./artifacts hello
-  LLVM_BIN=/path/to/llvm-project-21.1.8/build-llvm/bin python3 tests/run_movfuscator_tests.py hello prime
+  MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_movfuscator_tests.py
 """
 
 from __future__ import annotations
@@ -41,8 +44,16 @@ from movlite_symbol_check import (
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TESTS_DIR)
 
-# 默认用例：hello 必过；prime/e 等见 tests/README.md
+# 默认用例：非 ARM64 target 保持旧行为；ARM64 使用更完整的 validation 子集。
 DEFAULT_CASES = ["hello"]
+ARM64_DEFAULT_CASES = ["hello", "prime", "arithmetic", "crc32", "hanoi"]
+ARM64_EXPECTED_FAILURES = {
+    "crc32": "ordered pointer comparisons are outside v1",
+}
+CASE_RUN_TIMEOUTS = {
+    "prime": 60,
+    "hanoi": 90,
+}
 DISPATCH_CALL_RE = re.compile(r"\bbl\s+_?_*arm_lite_(?:cond_dispatch|dispatch_return|switch_dispatch)\b")
 FALLBACK_BRANCH_RE = re.compile(r"^\s*(?:b(?:\.[a-z]+)?|tbz|tbnz|cbz|cbnz)\s")
 UNRESOLVED_BLOCKADDR_RE = re.compile(r"^\s*\.quad\s+1\s*$")
@@ -84,6 +95,27 @@ def get_target_args() -> list[str]:
     """若设置了 TARGET 环境变量，返回 [-target, TARGET]，否则 []。"""
     t = os.environ.get("TARGET", "").strip()
     return ["-target", t] if t else []
+
+
+def is_arm64_target(target: str | None = None) -> bool:
+    t = (target if target is not None else os.environ.get("TARGET", "")).strip().lower()
+    return "arm64" in t or "aarch64" in t
+
+
+def default_cases_for_target(target: str | None = None) -> list[str]:
+    if is_arm64_target(target):
+        return list(ARM64_DEFAULT_CASES)
+    return list(DEFAULT_CASES)
+
+
+def expected_failure_reason(case: str, target: str | None = None) -> str | None:
+    if is_arm64_target(target):
+        return ARM64_EXPECTED_FAILURES.get(case)
+    return None
+
+
+def run_timeout_for_case(case: str) -> int:
+    return CASE_RUN_TIMEOUTS.get(case, 30)
 
 
 def get_mov_pass_name() -> str:
@@ -499,7 +531,7 @@ def _run_test_in_dir(
             return False, f"clang link failed: {out}{err}"
 
     # 4) 运行 mov 版并捕获 stdout（x86_64 在 ARM Mac 上用 arch -x86_64）
-    run_timeout = 60 if case == "prime" else 30  # prime 在 Rosetta 下较慢，60s；原生 x86_64 通常足够
+    run_timeout = run_timeout_for_case(case)
     mov_code, mov_stdout, mov_stderr = run_cmd_code(get_run_mov_cmd(bin_mov), cwd=tmp, timeout=run_timeout)
     with open(out_mov, "w", encoding="utf-8") as f:
         f.write(mov_stdout)
@@ -511,7 +543,7 @@ def _run_test_in_dir(
     )
     if not ok_ref:
         return False, f"reference clang failed: {err_ref}"
-    ref_code, ref_stdout, ref_stderr = run_cmd_code(get_run_mov_cmd(bin_ref), cwd=tmp, timeout=30)
+    ref_code, ref_stdout, ref_stderr = run_cmd_code(get_run_mov_cmd(bin_ref), cwd=tmp, timeout=run_timeout)
     with open(out_ref, "w", encoding="utf-8") as f:
         f.write(ref_stdout)
 
@@ -549,7 +581,7 @@ def parse_args() -> tuple[str | None, list[str]]:
             sys.exit(1)
         rest.append(args[i])
         i += 1
-    return output_dir, rest if rest else DEFAULT_CASES
+    return output_dir, rest if rest else default_cases_for_target()
 
 
 def main() -> int:
@@ -568,11 +600,17 @@ def main() -> int:
         print("请克隆 movfuscator 到仓库旁或设置 MOVFUSCATOR 环境变量", file=sys.stderr)
         return 1
 
+    passed = []
+    xfailed = []
     failed = []
     for case in cases:
         ok, msg = test_one(case, validation_dir, llvm_bin, build_dir, output_dir=output_dir)
         if ok:
             print(f"  PASS  {case}")
+            passed.append(case)
+        elif (reason := expected_failure_reason(case)) and reason in msg:
+            print(f"  XFAIL {case}: {reason}")
+            xfailed.append(case)
         else:
             print(f"  FAIL  {case}: {msg}")
             failed.append(case)
@@ -584,7 +622,10 @@ def main() -> int:
     if failed:
         print(f"\n失败: {len(failed)}/{len(cases)} — {failed}")
         return 1
-    print(f"\n全部通过: {len(cases)} 个用例")
+    if xfailed:
+        print(f"\n通过: {len(passed)} 个用例；预期失败: {len(xfailed)} 个 — {xfailed}")
+    else:
+        print(f"\n全部通过: {len(passed)} 个用例")
     return 0
 
 

@@ -68,5 +68,7 @@ float、vector、atomic、inline asm、function pointer / indirect call，以及
 build-llvm/bin/llc --version | grep aarch64movlite
 LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
 MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
-  python3 tests/run_movfuscator_tests.py hello prime arithmetic
+  python3 tests/run_movfuscator_tests.py
 ```
+
+ARM64 默认运行 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；`crc32` 当前命中 ordered pointer compare 边界，作为预期失败记录。
