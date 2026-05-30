@@ -14,7 +14,7 @@
 | **docs/DESIGN.md** | 基于 LLVM 的实现方案与阶段规划（推荐先读）。 |
 | **docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md** | AArch64MovLite v1 的实现汇总、关键取舍、验证命令和当前边界。 |
 | **movfuscator/** | 本地原版 M/o/Vfuscator clone，不纳入 Git 提交；用作参考与测试用例来源。 |
-| **tests/** | Unicorn 示例测试、movfuscator validation runner，以及 AArch64MovLite basic C 双轨执行比对。 |
+| **tests/** | 本机测试、静态检查、C 语义测试、movfuscator validation runner，以及 AArch64MovLite basic C 双轨执行比对。 |
 
 ## 目标
 
@@ -65,6 +65,7 @@ git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
   ```
 
 - **执行比对**
+  当前测试不依赖 Unicorn Engine，也不需要安装额外 CPU 模拟器；测试会在当前可运行的目标环境中执行生成的二进制，或通过静态检查 / C 语义测试验证。
   ```bash
   LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
   MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
