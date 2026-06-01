@@ -276,6 +276,7 @@ v1 只承诺 `-O0` LLVM IR，转换范围如下：
 | i32 `sdiv/srem/udiv/urem` | AArch64MovLite 直接展开为带 zero-divisor guard 的 IR 算术 |
 | signed/unsigned integer `icmp` | AArch64MovLite 直接展开为 IR `icmp` |
 | pointer `eq/ne` | AArch64MovLite 直接展开为 IR `icmp` |
+| 普通 integral pointer `ult/ule/ugt/uge` | AArch64MovLite 先 `ptrtoint` 到 intptr，再执行 unsigned integer `icmp` |
 | `br` | AArch64MovLite inline asm block-id dispatch |
 | `switch` | AArch64MovLite inline asm block-id dispatch |
 
@@ -303,7 +304,7 @@ C fallback 仅用于非-aarch64 或显式 fallback 构建，避免 Mach-O static
 v1 硬目标：
 
 - Apple Silicon macOS arm64 原生运行。
-- 基础 ANSI C 子集，重点是 32-bit signed/unsigned int、条件/循环/switch、普通函数、递归、局部/全局变量、char/int 数组、指针解引用、指针加减、字符串字面量、malloc/free、printf/puts/putchar/getchar。
+- 基础 ANSI C 子集，重点是 32-bit signed/unsigned int、条件/循环/switch、普通函数、递归、局部/全局变量、char/int 数组、指针解引用、指针加减、普通 integral pointer 的 unsigned ordered compare、字符串字面量、malloc/free、printf/puts/putchar/getchar。
 - 外部 libc 调用使用原生 ARM ABI，不要求 libc 本身 ARM-Lite 化。
 - 函数 ABI scaffolding、栈帧、call/return、符号取址、runtime helper 和 dispatch 桩属于 v1 豁免范围。
 
@@ -314,7 +315,7 @@ v1 明确不支持并在 pass 中报错：
 - atomic
 - inline asm
 - function pointer / indirect call
-- ordered pointer compare
+- signed 或 non-integral pointer ordered compare
 - 需要完整 struct/union/bitfield ABI 语义的场景
 
 ### 9.5 执行比对

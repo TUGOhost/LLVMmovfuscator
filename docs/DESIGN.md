@@ -278,6 +278,7 @@ v1 only commits to `-O0` LLVM IR. The current transform range is:
 | i32 `sdiv/srem/udiv/urem` | AArch64MovLite expands directly to IR arithmetic with a zero-divisor guard |
 | signed/unsigned integer `icmp` | AArch64MovLite expands directly to IR `icmp` |
 | pointer `eq/ne` | AArch64MovLite expands directly to IR `icmp` |
+| ordinary integral pointer `ult/ule/ugt/uge` | AArch64MovLite emits `ptrtoint` to intptr, then unsigned integer `icmp` |
 | `br` | AArch64MovLite inline-asm block-id dispatch |
 | `switch` | AArch64MovLite inline-asm block-id dispatch |
 
@@ -305,7 +306,7 @@ The C fallback is only for non-aarch64 or explicit fallback builds. This avoids 
 Hard v1 target:
 
 - Native execution on Apple Silicon macOS arm64.
-- A basic ANSI C subset, focused on 32-bit signed/unsigned int, conditionals, loops, switch, normal functions, recursion, local/global variables, char/int arrays, pointer dereference, pointer arithmetic, string literals, malloc/free, printf/puts/putchar/getchar.
+- A basic ANSI C subset, focused on 32-bit signed/unsigned int, conditionals, loops, switch, normal functions, recursion, local/global variables, char/int arrays, pointer dereference, pointer arithmetic, unsigned ordered comparisons over ordinary integral pointers, string literals, malloc/free, printf/puts/putchar/getchar.
 - External libc calls use the native ARM ABI; libc itself is not required to be ARM-Lite.
 - Function ABI scaffolding, stack frames, call/return, symbol materialization, runtime helpers, and dispatch stubs are v1 exemption areas.
 
@@ -316,7 +317,7 @@ v1 explicitly rejects these in the pass:
 - atomics
 - inline asm
 - function pointers / indirect calls
-- ordered pointer comparisons
+- signed or non-integral pointer ordered comparisons
 - scenarios that need full struct/union/bitfield ABI semantics
 
 ### 9.5 Execution Comparison

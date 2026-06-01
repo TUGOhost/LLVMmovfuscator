@@ -32,7 +32,7 @@ def test_arm64_default_cases_include_validation_suite():
     assert runner.default_cases_for_target("x86_64-apple-macosx") == ["hello"]
 
 
-def test_arm64_validation_runner_defaults_pass_with_crc32_xfail():
+def test_arm64_validation_runner_defaults_pass_with_crc32():
     repo = os.path.dirname(os.path.dirname(__file__))
     env = os.environ.copy()
     env["MOVFUSCATOR"] = os.path.join(repo, "movfuscator")
@@ -55,5 +55,5 @@ def test_arm64_validation_runner_defaults_pass_with_crc32_xfail():
     assert "PASS  hello" in result.stdout
     assert "PASS  prime" in result.stdout
     assert "PASS  arithmetic" in result.stdout
-    assert "XFAIL crc32" in result.stdout
+    assert "PASS  crc32" in result.stdout
     assert "PASS  hanoi" in result.stdout

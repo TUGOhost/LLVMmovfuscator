@@ -16,7 +16,6 @@
   用例名可为 hello、prime、arithmetic、crc32、hanoi 等（对应 validation/<名>.c）；
   不传则运行默认列表。TARGET 为 arm64/aarch64 时默认列表为
   hello、prime、arithmetic、crc32、hanoi；其它目标保持 hello。
-  ARM64 下 crc32 当前为预期失败：v1 不支持 ordered pointer compare。
 
 选项：
   -o DIR, --output-dir DIR  将每个用例的编译产物写入 DIR/<用例名>/，不删除，便于查看 .ll、可执行文件等。
@@ -47,9 +46,7 @@ REPO_ROOT = os.path.dirname(TESTS_DIR)
 # 默认用例：非 ARM64 target 保持旧行为；ARM64 使用更完整的 validation 子集。
 DEFAULT_CASES = ["hello"]
 ARM64_DEFAULT_CASES = ["hello", "prime", "arithmetic", "crc32", "hanoi"]
-ARM64_EXPECTED_FAILURES = {
-    "crc32": "ordered pointer comparisons are outside v1",
-}
+ARM64_EXPECTED_FAILURES = {}
 CASE_RUN_TIMEOUTS = {
     "prime": 60,
     "hanoi": 90,

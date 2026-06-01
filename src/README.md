@@ -6,7 +6,7 @@
 
 | 子目录   | 说明 |
 |----------|------|
-| **pass/**   | `MovOnlyPass` / `aarch64-movlite-prepare`：将 i32 `add/sub/mul/sdiv/srem/udiv/urem`、整数和指针 eq/ne 比较直接展开，将 `br`、`switch` 降到 ARM-Lite dispatch。 |
+| **pass/**   | `MovOnlyPass` / `aarch64-movlite-prepare`：将 i32 `add/sub/mul/sdiv/srem/udiv/urem`、整数比较、指针 eq/ne 与普通 integral pointer unsigned ordered compare 直接展开，将 `br`、`switch` 降到 ARM-Lite dispatch。 |
 | **runtime/** | `mov_state.c` dispatch state、`mov_stubs.c` 兼容 helper ABI 与 `arm64_lite_runtime.S` dispatch 桩。runtime/libc/ABI scaffolding 属于 v1 豁免范围，不要求自身 ARM-Lite 化。 |
 
 ## 构建
@@ -53,7 +53,7 @@ ninja -C build
 - 仅承诺 `-O0` LLVM IR。
 - i32 `add/sub/mul/sdiv/srem/udiv/urem` → ARM-Lite 路径直接展开为 IR；除零保持当前 helper 语义，返回 0。
 - signed/unsigned integer `icmp` → ARM-Lite 路径直接展开为 IR `icmp`。
-- pointer `eq/ne` → ARM-Lite 路径直接展开为 IR `icmp`；ordered pointer compare 不支持。
+- pointer `eq/ne` → ARM-Lite 路径直接展开为 IR `icmp`；普通 integral pointer 的 `ult/ule/ugt/uge` 通过 `ptrtoint` 降到 intptr 后执行 unsigned integer `icmp`。
 - `br` 与 `switch` → ARM-Lite block-id dispatch；runner 会清理 dispatch 调用后的 native fallback branch 并检查 block table 不含 unresolved `.quad 1`。
 - AArch64MovLite runner 会检查最终 binary 不含 `__mov_*` helper 符号；`mov_stubs.c` helper 保留给兼容/fallback 路径。
 - 普通函数、递归、局部/全局变量、char/int 数组、指针解引用、指针加减、字符串字面量、malloc/free、printf/puts/putchar/getchar 通过基础 C suite 覆盖。
@@ -71,4 +71,4 @@ MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/
   python3 tests/run_movfuscator_tests.py
 ```
 
-ARM64 默认运行 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；`crc32` 当前命中 ordered pointer compare 边界，作为预期失败记录。
+ARM64 默认运行 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；`crc32` 通过普通 integral pointer 的 unsigned ordered compare lowering 跑通。

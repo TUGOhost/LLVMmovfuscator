@@ -43,7 +43,7 @@
 - Movfuscator validation cases such as `crc32` and `hanoi` are not source files under `tests/`; they resolve to `<MOVFUSCATOR>/validation/<case>.c`.
 - With `TARGET=arm64-apple-macosx`, no-argument runs default to `hello`, `prime`, `arithmetic`, `crc32`, and `hanoi`.
 - `hello` is a smoke case only. Treat `prime` as the meaningful integration check for control-flow correctness.
-- `crc32` is currently an ARM64 expected failure for the v1 ordered-pointer-compare boundary; the expected message must mention `ordered pointer comparisons are outside v1`.
+- `crc32` is part of the ARM64 passing default set; it depends on unsigned ordered pointer compare lowering for ordinary integral pointers.
 - `hanoi` uses the original default height 8 and has a longer per-case timeout.
 - Use `-o DIR` / `--output-dir DIR` when debugging so generated `.ll`, transformed `.ll`, assembly, binaries, and captured stdout are preserved.
 - On Apple Silicon, x86_64 target runs may build x86_64 runtime stubs and invoke `arch -x86_64`; treat that as intentional.

@@ -60,7 +60,7 @@ python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi
 
 - **Meaningful pass criterion:** treat **prime** as the key signal. A passing `hello` only proves a smoke path; that binary is not meaningfully rewritten by the mov-only pipeline.
 - **prime:** ARM32/ARM64 use the **arm-lite dispatch loop model** (block ID + jump table), avoiding SIGBUS from BlockAddress. For native **ARM64** tests, use `TARGET=arm64-apple-macosx`; for **x86_64** verification, use `TARGET=x86_64-apple-macosx`. The script can build an x86_64 runtime and run through `arch -x86_64`; on ARM Macs, Rosetta x86_64 `prime` is slower, so the runner gives it a longer timeout.
-- **ARM64 default validation set:** `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`. `crc32` is currently an `XFAIL` because v1 does not support ordered pointer compare; `hanoi` uses the original default height 8 and gets a longer timeout.
+- **ARM64 default validation set:** `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`. `crc32` passes through unsigned ordered pointer comparison lowering for ordinary integral pointers; `hanoi` uses the original default height 8 and gets a longer timeout.
 - **Cases such as e:** `e.c` uses old-style C with implicit `int`, so compilation options need to be relaxed.
 - Optional environment variables: `LLVM_BIN`, `BUILD`, `MOVFUSCATOR`, `TARGET`, and `MOV_PASS`; see the script header for details.
 

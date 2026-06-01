@@ -72,7 +72,7 @@ git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
     python3 tests/run_movfuscator_tests.py
   ```
   runner 会构建 reference 与 MovLite 两条路径，使用相同 stdin/argv，硬比较 stdout 和 process exit code。
-  ARM64 默认验证 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；其中 `crc32` 当前因 v1 不支持 ordered pointer compare 记录为预期失败。
+  ARM64 默认验证 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；`crc32` 通过普通 integral pointer 的 unsigned ordered compare lowering 跑通。
 
 - **设计与实现**
   阅读 [docs/DESIGN.md](docs/DESIGN.md) 了解方案与阶段；阅读 [docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md](docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md) 查看 v1 实现汇总；代码在 `src/`。

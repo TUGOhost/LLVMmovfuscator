@@ -76,7 +76,7 @@ git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
   ```
   The runner builds both the reference and MovLite paths, runs them with the same stdin/argv, and strictly compares stdout plus process exit code.
 
-  ARM64 validates `hello`, `prime`, `arithmetic`, `crc32`, and `hanoi` by default. `crc32` is currently recorded as an expected failure because v1 does not support ordered pointer comparisons.
+  ARM64 validates `hello`, `prime`, `arithmetic`, `crc32`, and `hanoi` by default. `crc32` now passes via unsigned ordered pointer comparison lowering for ordinary integral pointers.
 
 - **Design and implementation notes**
   Read [docs/DESIGN.md](docs/DESIGN.md) for the design and phase plan. Read [docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md](docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md) for the v1 implementation summary. Source code lives under `src/`.

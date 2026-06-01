@@ -6,6 +6,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InlineAsm.h"
@@ -567,6 +568,23 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
                 case CmpInst::ICMP_EQ:
                 case CmpInst::ICMP_NE: {
                   Value *Cond = Builder.CreateICmp(IC->getPredicate(), L, R);
+                  IC->replaceAllUsesWith(Cond);
+                  IC->eraseFromParent();
+                  Changed = true;
+                  break;
+                }
+                case CmpInst::ICMP_ULT:
+                case CmpInst::ICMP_ULE:
+                case CmpInst::ICMP_UGT:
+                case CmpInst::ICMP_UGE: {
+                  const DataLayout &DL = M.getDataLayout();
+                  if (DL.isNonIntegralPointerType(L->getType()))
+                    failUnsupported(I, "ordered non-integral pointer comparisons are outside v1");
+                  auto *IntPtrTy = DL.getIntPtrType(
+                      Ctx, L->getType()->getPointerAddressSpace());
+                  Value *LI = Builder.CreatePtrToInt(L, IntPtrTy);
+                  Value *RI = Builder.CreatePtrToInt(R, IntPtrTy);
+                  Value *Cond = Builder.CreateICmp(IC->getPredicate(), LI, RI);
                   IC->replaceAllUsesWith(Cond);
                   IC->eraseFromParent();
                   Changed = true;

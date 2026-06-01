@@ -150,7 +150,7 @@ pass 名称：
 
 - pointer `eq` -> direct IR `icmp eq`
 - pointer `ne` -> direct IR `icmp ne`
-- ordered pointer compare 明确不支持
+- 普通 integral pointer 的 `ult/ule/ugt/uge` -> `ptrtoint` 到 intptr 后执行 unsigned integer `icmp`
 - mixed pointer/integer compare 明确不支持
 
 ### 4.3 控制流 lowering
@@ -197,7 +197,7 @@ pass 会对以下 IR 明确报错：
 - atomic
 - inline asm
 - function pointer / indirect call
-- ordered pointer compare
+- signed 或 non-integral pointer ordered compare
 - 需要完整 struct/union/bitfield ABI 语义的场景
 
 ## 5. runtime ABI
@@ -290,6 +290,7 @@ __arm_lite_switch_dispatch
 - char/int 数组
 - 指针解引用
 - 指针加减
+- 普通 integral pointer 的 unsigned ordered compare
 - 字符串字面量
 - malloc/free
 - printf/getchar

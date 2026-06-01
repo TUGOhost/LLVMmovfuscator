@@ -156,7 +156,7 @@ Pointer comparisons:
 
 - pointer `eq` -> direct IR `icmp eq`
 - pointer `ne` -> direct IR `icmp ne`
-- ordered pointer comparisons are explicitly unsupported
+- pointer `ult/ule/ugt/uge` over ordinary integral pointers -> `ptrtoint` to intptr, then unsigned integer `icmp`
 - mixed pointer/integer comparisons are explicitly unsupported
 
 ### 4.3 Control-Flow Lowering
@@ -203,7 +203,7 @@ The pass errors out for these IR features:
 - atomics
 - inline asm
 - function pointers / indirect calls
-- ordered pointer comparisons
+- signed or non-integral pointer ordered comparisons
 - scenarios requiring complete struct/union/bitfield ABI semantics
 
 ## 5. Runtime ABI
@@ -296,6 +296,7 @@ Coverage:
 - char/int arrays
 - pointer dereference
 - pointer arithmetic
+- unsigned ordered pointer comparisons over ordinary integral pointers
 - string literals
 - malloc/free
 - printf/getchar
