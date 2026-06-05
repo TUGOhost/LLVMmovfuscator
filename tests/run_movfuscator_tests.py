@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 """
-使用 movfuscator/validation 下的 C 用例测试 LLVM-mov 流水线：
+使用内置 movfuscator validation C 用例测试 LLVM-mov 流水线：
   clang -> IR -> opt target-prep pass -> 编译/链接 runtime 桩 -> 运行，并与「正常编译运行」结果对比。
 
 依赖：已构建的 LLVM（clang/opt）、本仓库 build/pass/MovOnlyPass.so、build/runtime/libmov_runtime_stubs.a。
 环境变量（可选）：
   LLVM_BIN     — LLVM 的 bin 目录（含 clang、opt），不设则从 build/CMakeCache.txt 的 LLVM_DIR 推导。
   BUILD        — 本仓库 build 目录，默认 <repo>/build。
-  MOVFUSCATOR  — movfuscator 仓库根目录，默认 <repo>/../movfuscator；用例来自 <MOVFUSCATOR>/validation/。
+  MOVFUSCATOR  — 可选 movfuscator 仓库根目录；设置后用例来自 <MOVFUSCATOR>/validation/。
+                  不设置时使用仓库内置 tests/cases/movfuscator_validation/。
   TARGET       — 强制 clang/opt 目标（如 arm64-apple-macosx、x86_64-apple-macosx），不设则用默认 triple。
   MOV_PASS     — opt pass 名称，默认 arm64/aarch64 用 aarch64-movlite-prepare，其它目标用 mov-only。
 
 用法：
   python3 tests/run_movfuscator_tests.py [选项] [用例名...]
-  用例名可为 hello、prime、arithmetic、crc32、hanoi 等（对应 validation/<名>.c）；
+  用例名可为 hello、prime、arithmetic、crc32、hanoi 等（对应 <用例目录>/<名>.c）；
   不传则运行默认列表。TARGET 为 arm64/aarch64 时默认列表为
-  hello、prime、arithmetic、crc32、hanoi；其它目标保持 hello。
+  hello、prime、arithmetic、crc32、hanoi、sudoku、nqueens、knight、
+  e、pi、s2、mersenne、md5；其它目标保持 hello。
 
 选项：
   -o DIR, --output-dir DIR  将每个用例的编译产物写入 DIR/<用例名>/，不删除，便于查看 .ll、可执行文件等。
 示例：
   python3 tests/run_movfuscator_tests.py -o ./artifacts hello
-  MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_movfuscator_tests.py
+  TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_movfuscator_tests.py
 """
 
 from __future__ import annotations
@@ -42,14 +44,30 @@ from movlite_symbol_check import (
 # 仓库根与 tests 目录
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TESTS_DIR)
+BUILTIN_VALIDATION_DIR = os.path.join(TESTS_DIR, "cases", "movfuscator_validation")
 
 # 默认用例：非 ARM64 target 保持旧行为；ARM64 使用更完整的 validation 子集。
 DEFAULT_CASES = ["hello"]
-ARM64_DEFAULT_CASES = ["hello", "prime", "arithmetic", "crc32", "hanoi"]
+ARM64_DEFAULT_CASES = [
+    "hello",
+    "prime",
+    "arithmetic",
+    "crc32",
+    "hanoi",
+    "sudoku",
+    "nqueens",
+    "knight",
+    "e",
+    "pi",
+    "s2",
+    "mersenne",
+    "md5",
+]
 ARM64_EXPECTED_FAILURES = {}
 CASE_RUN_TIMEOUTS = {
     "prime": 60,
     "hanoi": 90,
+    "knight": 60,
 }
 DISPATCH_CALL_RE = re.compile(r"\bbl\s+_?_*arm_lite_(?:cond_dispatch|dispatch_return|switch_dispatch)\b")
 FALLBACK_BRANCH_RE = re.compile(r"^\s*(?:b(?:\.[a-z]+)?|tbz|tbnz|cbz|cbnz)\s")
@@ -306,8 +324,10 @@ def get_clang_include_args() -> list[str]:
 
 
 def get_movfuscator_validation() -> str:
-    base = os.environ.get("MOVFUSCATOR", os.path.join(REPO_ROOT, "..", "movfuscator")).strip()
-    return os.path.join(base, "validation")
+    base = os.environ.get("MOVFUSCATOR", "").strip()
+    if base:
+        return os.path.join(base, "validation")
+    return BUILTIN_VALIDATION_DIR
 
 
 def run_cmd(
@@ -594,7 +614,7 @@ def main() -> int:
     validation_dir = get_movfuscator_validation()
     if not os.path.isdir(validation_dir):
         print(f"movfuscator validation 目录不存在: {validation_dir}", file=sys.stderr)
-        print("请克隆 movfuscator 到仓库旁或设置 MOVFUSCATOR 环境变量", file=sys.stderr)
+        print("请确认内置 tests/cases/movfuscator_validation 存在，或设置 MOVFUSCATOR 指向外部 movfuscator 根目录", file=sys.stderr)
         return 1
 
     passed = []

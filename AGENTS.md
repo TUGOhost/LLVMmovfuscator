@@ -11,7 +11,7 @@ LLVMmovfuscator's active goal is ARM-platform mov-style obfuscation: use LLVM to
 ```text
 LLVMmovfuscator/
 |- src/                 # LLVM-mov MVP: pass + runtime stubs/ARM-Lite asm
-|- tests/               # Unicorn harness + LLVM-mov integration runner
+|- tests/               # LLVM-mov integration runner + built-in validation subset
 |- patches/             # Small dependency patches committed instead of full upstream trees
 |- movfuscator/         # Local original upstream-style compiler clone, ignored by Git
 |- docs/                # Design rationale and roadmap
@@ -31,7 +31,7 @@ LLVMmovfuscator/
 | ARM-Lite contract | `src/pass/ArmLiteISA.h` | Allowed minimal ARM instruction model and shared symbol names. |
 | Runtime stubs | `src/runtime/mov_stubs.c` | MVP C helpers and weak ARM dispatch fallbacks, not final pure-mov runtime. |
 | Runtime selection | `src/runtime/CMakeLists.txt` | Adds ARM32/ARM64 assembly runtime files based on target processor. |
-| Local tests | `tests/AGENTS.md` | Prefer Unicorn-based validation for agent work. |
+| Local tests | `tests/AGENTS.md` | Prefer current local runner and MovLite checks for agent work. |
 | Original compiler flow | `movfuscator/AGENTS.md` | Subtree-specific guide for LCC backend and validation corpus. |
 
 ## CODE MAP
@@ -43,7 +43,6 @@ LLVMmovfuscator/
 | `storeBlockAddressViaAsm` | function | `src/pass/MovOnlyPass.cpp:213` | ARM block-address store workaround for AArch64/ARM lowering. |
 | `DISPATCH_TARGET` | constant | `src/pass/ArmLiteISA.h:39` | Shared ARM-Lite dispatch target symbol name. |
 | `__arm_lite_dispatch_return` | function | `src/runtime/mov_stubs.c:46` | Weak C fallback for ARM-Lite block-table dispatch. |
-| `create_emulator` | function | `tests/unicorn_runner.py:44` | Creates Unicorn instances for `x86_64`, `x86_32`, `arm32`, `arm64`. |
 | `build_arm_runtime` | function | `tests/run_movfuscator_tests.py:144` | Cross-builds ARM runtime stubs when `TARGET` and current build architecture differ. |
 | `test_one` | function | `tests/run_movfuscator_tests.py:259` | End-to-end LLVM-mov pipeline validation against one movfuscator case. |
 
@@ -54,7 +53,7 @@ LLVMmovfuscator/
 - When explaining project purpose, emphasize ARM mov/data-transfer obfuscation first; the x86 M/o/Vfuscator material is reference, compatibility background, and validation input.
 - On ARM, read "mov-only" as restricted data-transfer lowering (`MOV`/`LDR`/`STR` family plus current ARM-Lite dispatch scaffolding), not literal x86 mov semantics.
 - Docs are mostly Chinese with English identifiers and command names; preserve that mix instead of translating code-facing names.
-- `tests/run_movfuscator_tests.py` does not default to this repo's bundled `movfuscator/`; set `MOVFUSCATOR=$PWD/movfuscator` if you want local cases.
+- `tests/run_movfuscator_tests.py` defaults to the committed subset in `tests/cases/movfuscator_validation/`; set `MOVFUSCATOR=/path/to/movfuscator` only when comparing against an external/full validation corpus.
 - The current MVP pass/runtime covers i32 add/sub/mul, unsigned div/rem helpers, integer comparisons, and branch lowering; check `MovOnlyPass.cpp` plus `mov_stubs.c` before changing support claims.
 - The pass plugin path is `build/pass/MovOnlyPass.so`; runtime archive path is `build/runtime/libmov_runtime_stubs.a`.
 
@@ -64,7 +63,7 @@ LLVMmovfuscator/
 - Do not point `LLVM_DIR` at `build-llvm/` root; it must be the `lib/cmake/llvm` directory.
 - Do not assume the pass plugin lives directly under `build/`; current CMake emits it under `build/pass/`.
 - Do not treat `hello` as proof the mov-only pipeline is correct; `tests/README.md` calls out `prime` as the meaningful integration case.
-- Do not bypass Unicorn-based tests when validating generated binaries for agent-driven work.
+- Do not bypass the current MovLite/validation runner checks when validating generated binaries for agent-driven work.
 - Do not change ARM runtime selection without checking both `src/runtime/CMakeLists.txt` and `tests/run_movfuscator_tests.py` target-runtime fallback logic.
 
 ## UNIQUE STYLES
@@ -79,7 +78,7 @@ cmake -S src -B build -G Ninja -DLLVM_DIR=$PWD/build-llvm/lib/cmake/llvm
 ninja -C build
 python3 -m pip install -r tests/requirements.txt
 python3 -m pytest tests/ -v
-MOVFUSCATOR=$PWD/movfuscator python3 tests/run_movfuscator_tests.py hello prime
+TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py
 ```
 
 ## NOTES

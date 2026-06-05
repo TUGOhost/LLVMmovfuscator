@@ -12,6 +12,7 @@
 |------|----------|-------|
 | Human context | `tests/README.md` | Explains setup, meaningful cases, and target quirks. |
 | Basic C cases | `tests/cases/basic_c/` | Small owned C cases for targeted pipeline coverage. |
+| Built-in movfuscator cases | `tests/cases/movfuscator_validation/` | Default validation subset copied from the reference corpus. |
 | Basic C runner | `tests/run_basic_c_tests.py` | Reference execution vs AArch64MovLite pipeline comparison. |
 | Pipeline tests | `tests/run_movfuscator_tests.py` | Clang -> IR -> mov-only pass -> runtime -> stdout comparison. |
 | Assembly verifier | `tests/movlite_asm_verifier.py` | Checks AArch64MovLite core instruction and addressing constraints. |
@@ -25,7 +26,7 @@
 | `check_no_mov_helper_symbols` | function | `tests/movlite_symbol_check.py:38` | Verifies linked binaries do not retain helper symbols. |
 | `test_value_abi_equality_gating_vpc_tables_vm_and_external_request` | test | `tests/test_movlite_semantics.py:32` | Compiles and runs MovLite runtime semantics checks. |
 | `DEFAULT_CASES` | constant | `tests/run_movfuscator_tests.py:48` | Non-ARM64 default remains `hello`. |
-| `ARM64_DEFAULT_CASES` | constant | `tests/run_movfuscator_tests.py:49` | ARM64 default validation cases: `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`. |
+| `ARM64_DEFAULT_CASES` | constant | `tests/run_movfuscator_tests.py:50` | ARM64 default validation cases: `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`, `sudoku`, `nqueens`, `knight`, `e`, `pi`, `s2`, `mersenne`, `md5`. |
 | `default_cases_for_target` | function | `tests/run_movfuscator_tests.py:105` | Selects the default case list from `TARGET`. |
 | `get_llvm_bin` | function | `tests/run_movfuscator_tests.py:67` | Infers `LLVM_BIN` from env or `build/CMakeCache.txt`. |
 | `build_x86_64_runtime` | function | `tests/run_movfuscator_tests.py:158` | Builds x86_64 stubs for cross-arch runs. |
@@ -39,12 +40,14 @@
 - For quick local checks, run focused pytest targets such as `test_movlite_asm_verifier.py` and `test_movlite_semantics.py`.
 - For project-goal claims, prefer ARM32/ARM64 pipeline coverage; use x86 results as reference/comparison unless the task explicitly targets x86.
 - `tests/run_movfuscator_tests.py` can infer `LLVM_BIN` from `build/CMakeCache.txt`; env vars override when needed.
-- The runner does **not** default to this repo's bundled `movfuscator/`; it defaults to `../movfuscator/validation`. Use `MOVFUSCATOR=$PWD/movfuscator` for the in-repo subtree.
-- Movfuscator validation cases such as `crc32` and `hanoi` are not source files under `tests/`; they resolve to `<MOVFUSCATOR>/validation/<case>.c`.
-- With `TARGET=arm64-apple-macosx`, no-argument runs default to `hello`, `prime`, `arithmetic`, `crc32`, and `hanoi`.
+- The runner defaults to the committed subset in `tests/cases/movfuscator_validation/`; set `MOVFUSCATOR=/path/to/movfuscator` only when comparing against an external reference tree.
+- Movfuscator validation cases such as `crc32` and `hanoi` resolve to `tests/cases/movfuscator_validation/<case>.c` unless `MOVFUSCATOR` overrides the source root.
+- With `TARGET=arm64-apple-macosx`, no-argument runs default to `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`, `sudoku`, `nqueens`, `knight`, `e`, `pi`, `s2`, `mersenne`, and `md5`.
 - `hello` is a smoke case only. Treat `prime` as the meaningful integration check for control-flow correctness.
 - `crc32` is part of the ARM64 passing default set; it depends on unsigned ordered pointer compare lowering for ordinary integral pointers.
 - `hanoi` uses the original default height 8 and has a longer per-case timeout.
+- `knight` is part of the default set but also has a longer per-case timeout because it emits animated ANSI output.
+- The built-in `e`, `pi`, `s2`, `mersenne`, and `md5` cases preserve their original logic but use explicit `int main` for modern Clang.
 - Use `-o DIR` / `--output-dir DIR` when debugging so generated `.ll`, transformed `.ll`, assembly, binaries, and captured stdout are preserved.
 - On Apple Silicon, x86_64 target runs may build x86_64 runtime stubs and invoke `arch -x86_64`; treat that as intentional.
 - `TARGET` can force clang/opt triples such as `x86_64-apple-macosx` or `arm64-apple-macosx`.
@@ -54,7 +57,7 @@
 - Do not add or require Unicorn installation for the current test suite.
 - Do not treat full `python3 -m pytest tests/ -v` as a pure unit suite; integration tests require LLVM/build outputs and a runnable target environment.
 - Do not hardcode LLVM tool paths if `build/CMakeCache.txt` or env vars already define them.
-- Do not forget `MOVFUSCATOR=$PWD/movfuscator` when you want the local bundled validation corpus.
+- Do not set `MOVFUSCATOR` for the default committed validation subset; use it only for external/full corpus comparisons.
 - Do not discard `-o` artifacts while investigating a failing pipeline case.
 - Do not treat runtime cross-builds in the runner as drift from CMake; they are fallback scaffolding for target mismatch.
 
@@ -62,8 +65,8 @@
 ```bash
 python3 -m pytest tests/test_movlite_asm_verifier.py tests/test_movlite_semantics.py -v
 python3 tests/run_basic_c_tests.py
-MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py
-MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py -o artifacts
+TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py
+TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py -o artifacts
 python3 -m pytest tests/ -v
 ```
 

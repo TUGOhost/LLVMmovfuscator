@@ -23,6 +23,7 @@ def test_basic_c_runner_has_cases():
         "control_switch_recursion.c",
         "int_arith.c",
         "memory_io_heap.c",
+        "pointer_order.c",
     ]
 
 

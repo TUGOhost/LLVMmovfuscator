@@ -9,7 +9,7 @@ Lightweight unit tests only need Python and pytest. Pipeline tests also need the
 - `build-llvm/bin/clang`, `opt`, and `llc`
 - `build/pass/MovOnlyPass.so`
 - `build/runtime/libmov_runtime_stubs.a`
-- The movfuscator validation case directory; these case sources are outside `tests/`. When using the in-repository copy, set `MOVFUSCATOR=$PWD/movfuscator`.
+- The built-in movfuscator validation subset under `tests/cases/movfuscator_validation/`. Set `MOVFUSCATOR=/path/to/movfuscator` only when you intentionally want to use an external validation tree.
 
 `tests/` currently has no extra pip dependency file and does not require a CPU emulator.
 
@@ -23,7 +23,7 @@ python3 -m pytest tests/test_movlite_asm_verifier.py tests/test_movlite_semantic
 python3 tests/run_basic_c_tests.py
 
 # movfuscator validation cases
-MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
   python3 tests/run_movfuscator_tests.py
 
 # Full pytest run; requires complete build outputs and a runnable target environment
@@ -40,28 +40,28 @@ See also:
 
 ## movfuscator Case Tests
 
-The movfuscator case runner uses C files from the **validation** directory of [movfuscator](https://github.com/xoreaxeaxeax/movfuscator) to test this repository's "Clang -> IR -> mov-only Pass -> link runtime stubs -> run" pipeline, then compares the result with normal compiled execution.
+The movfuscator case runner uses a committed subset of [movfuscator](https://github.com/xoreaxeaxeax/movfuscator) **validation** C files to test this repository's "Clang -> IR -> mov-only Pass -> link runtime stubs -> run" pipeline, then compares the result with normal compiled execution.
 
-Those C sources are not stored under `tests/`. Case names such as `crc32` and `hanoi` resolve to `<MOVFUSCATOR>/validation/crc32.c` and `<MOVFUSCATOR>/validation/hanoi.c`. In this repository layout, the local copy is under `movfuscator/validation/`, so commands should set `MOVFUSCATOR=$PWD/movfuscator` when they intend to use that copy.
+By default, case names such as `crc32` and `hanoi` resolve to `tests/cases/movfuscator_validation/crc32.c` and `tests/cases/movfuscator_validation/hanoi.c`. If `MOVFUSCATOR` is set, the runner instead resolves cases from `<MOVFUSCATOR>/validation/<name>.c`, which is useful when comparing against the full reference corpus.
 
-**Prerequisites:** LLVM has been built (`clang` / `opt` / `llc`), this repository has `build/pass/MovOnlyPass.so` and `build/runtime/libmov_runtime_stubs.a`, and movfuscator is cloned next to this repository or `MOVFUSCATOR` points to its root.
+**Prerequisites:** LLVM has been built (`clang` / `opt` / `llc`), this repository has `build/pass/MovOnlyPass.so` and `build/runtime/libmov_runtime_stubs.a`, and the built-in validation subset is present.
 
 ```bash
 # Run from the repository root; LLVM_BIN can be inferred from build/CMakeCache.txt
 python3 tests/run_movfuscator_tests.py
 
-# ARM64 default cases: hello, prime, arithmetic, crc32, hanoi
-MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+# ARM64 default cases use the built-in validation subset
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
   python3 tests/run_movfuscator_tests.py
 
-# Explicit cases, corresponding to movfuscator/validation/<name>.c
-python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi
+# Explicit cases, corresponding to tests/cases/movfuscator_validation/<name>.c
+python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi sudoku nqueens knight e pi s2 mersenne md5
 ```
 
 - **Meaningful pass criterion:** treat **prime** as the key signal. A passing `hello` only proves a smoke path; that binary is not meaningfully rewritten by the mov-only pipeline.
 - **prime:** ARM32/ARM64 use the **arm-lite dispatch loop model** (block ID + jump table), avoiding SIGBUS from BlockAddress. For native **ARM64** tests, use `TARGET=arm64-apple-macosx`; for **x86_64** verification, use `TARGET=x86_64-apple-macosx`. The script can build an x86_64 runtime and run through `arch -x86_64`; on ARM Macs, Rosetta x86_64 `prime` is slower, so the runner gives it a longer timeout.
-- **ARM64 default validation set:** `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`. `crc32` passes through unsigned ordered pointer comparison lowering for ordinary integral pointers; `hanoi` uses the original default height 8 and gets a longer timeout.
-- **Cases such as e:** `e.c` uses old-style C with implicit `int`, so compilation options need to be relaxed.
+- **ARM64 default validation set:** `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`, `sudoku`, `nqueens`, `knight`, `e`, `pi`, `s2`, `mersenne`, `md5`. `crc32` passes through unsigned ordered pointer comparison lowering for ordinary integral pointers; `hanoi` and `knight` use longer per-case timeouts.
+- **Old-style C cases:** the built-in copies of `e`, `pi`, `s2`, `mersenne`, and `md5` preserve the original validation logic but use explicit `int main` so modern Clang accepts them.
 - Optional environment variables: `LLVM_BIN`, `BUILD`, `MOVFUSCATOR`, `TARGET`, and `MOV_PASS`; see the script header for details.
 
 ## Directory Layout
@@ -72,10 +72,11 @@ python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi
 | **README.md** | This English test framework document. |
 | **README.zh-cn.md** | Chinese version of this document. |
 | **cases/basic_c/** | Basic C coverage cases owned by `tests/`. |
+| **cases/movfuscator_validation/** | Committed movfuscator validation subset used by default. |
 | **movlite_asm_verifier.py** | AArch64MovLite assembly constraint checker. |
 | **movlite_symbol_check.py** | Post-link binary helper-symbol checker. |
 | **run_basic_c_tests.py** | Reference execution vs MovLite pipeline comparison for basic C cases. |
-| **run_movfuscator_tests.py** | LLVM-mov pipeline tests using external or nested `movfuscator/validation` C cases. |
+| **run_movfuscator_tests.py** | LLVM-mov pipeline tests using the built-in or external movfuscator validation C cases. |
 | **test_basic_c_runner.py** | Pytest coverage for the basic C runner and symbol/assembly checks. |
 | **test_movfuscator_validation_runner.py** | Pytest coverage for movfuscator validation runner defaults and integration behavior. |
 | **test_movlite_asm_verifier.py** | Unit tests for the MovLite assembly verifier. |
