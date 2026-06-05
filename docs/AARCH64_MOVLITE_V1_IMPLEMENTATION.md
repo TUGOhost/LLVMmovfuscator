@@ -159,6 +159,18 @@ Pointer comparisons:
 - pointer `ult/ule/ugt/uge` over ordinary integral pointers -> `ptrtoint` to intptr, then unsigned integer `icmp`
 - mixed pointer/integer comparisons are explicitly unsupported
 
+Engineering v2 scalar floating point:
+
+| IR | AArch64MovLite v2 lowering |
+|----|----------------------------|
+| `fadd/fsub/fmul/fdiv` over `float`/`double` | bitcast to integer bit patterns, temporarily call committed SoftFloat primitives such as `float32_add`/`float64_add`, then inline the imported SoftFloat bitcode before output |
+| `fneg` over `float`/`double` | expand in IR as sign-bit xor over the IEEE bit pattern |
+| `fcmp oeq/une/olt/ole/ogt/oge` | temporarily use SoftFloat `eq`/`lt`/`le` primitives and compose the predicate in IR; strict inlining removes the primitive calls |
+| `sitofp/uitofp/fptosi/fptoui/fpext/fptrunc` | lower through SoftFloat conversion primitives such as `int32_to_float32`, `float32_to_int32_round_to_zero`, `float32_to_float64`, and `float64_to_float32`, then inline them |
+| `llvm.fmuladd.*` | lower to SoftFloat primitive-backed multiply followed by primitive-backed add, then inline both primitive bodies |
+
+The v2 runtime includes SoftFloat-derived source under `src/runtime/softfloat/`. CMake builds `build/pass/softfloat_movlite.bc`, and `MovOnlyPass` links that bitcode into modules that need scalar FP lowering, marks imported functions for forced inlining, and deletes the imported function bodies before the prepared IR is written. `MOVLITE_SOFTFLOAT_BC` can override the bitcode path. `movlite_soft_*` wrapper symbols remain as runtime ABI/test entry points, but `MovOnlyPass` does not emit calls to them; the validation runner rejects prepared AArch64MovLite IR that still contains `movlite_soft_*` or SoftFloat function calls/declarations, and rejects final binaries with SoftFloat function symbols. Runtime/helper/libc/ABI code remains engineering scaffolding and is not required to satisfy the strict ARM-Lite whitelist. For direct `float64_*` calls, the pass swaps the two 32-bit words at the SoftFloat ABI boundary because SoftFloat's `{high, low}` aggregate ABI order differs from IEEE `double` bit order. User programs that directly call or take addresses of SoftFloat APIs, such as `timesoftfloat`, are outside strict-inline scope.
+
 ### 4.3 Control-Flow Lowering
 
 ARM-Lite control flow uses a per-function block table and block IDs:
@@ -198,13 +210,14 @@ As a result, generated `.s` may still show native fallback terminators from pres
 
 The pass errors out for these IR features:
 
-- floating point
-- vectors
+- LLVM SIMD vectors
+- floating-point widths other than scalar `float`/`double`
 - atomics
 - inline asm
-- function pointers / indirect calls
 - signed or non-integral pointer ordered comparisons
 - scenarios requiring complete struct/union/bitfield ABI semantics
+
+Ordinary indirect calls are allowed in engineering v2 as ABI scaffolding. Direct SoftFloat API references and function-pointer benchmarks such as `timesoftfloat` are not strict-inline supported. C aggregate structs that contain scalar float fields are handled through normal ABI scaffolding; this is distinct from LLVM SIMD vector support.
 
 ## 5. Runtime ABI
 
@@ -435,7 +448,8 @@ Completed:
 - the `.s -> clang link -> native arm64 executable` path works;
 - the full basic C suite passes dual-path execution comparison;
 - `hello`, `prime`, and `arithmetic` pass dual-path execution comparison;
-- the runner checks for remaining dispatch helper calls, unresolved block-table entries, and `__mov_*` helper symbols in final binaries.
+- scalar FP v2 strict-inline validation passes for `float`, `float_reg_spill`, `mandelbrot`, `sin`, `ray`, `ray3`, `3d`, and two-stage `gen_alu_test` when `MOVFUSCATOR` points at the full local validation tree; `timesoftfloat` is excluded because it directly takes SoftFloat function addresses;
+- the runner checks for remaining dispatch helper calls, unresolved block-table entries, `__mov_*` helper symbols, and SoftFloat function symbols in final binaries.
 
 Not complete or later-stage:
 
@@ -444,7 +458,7 @@ Not complete or later-stage:
 - AArch64MovLite currently reuses the AArch64 backend and has no custom SelectionDAG/GlobalISel lowering;
 - `llc -filetype=obj` is only a staged experiment, not the hard v1 path;
 - `-O0` is the only committed path; `-O2`/`-O3` are not accepted for obfuscation or semantic correctness;
-- float, vector, atomic, inline asm, function pointer, and complex ABI cases are unsupported;
+- SIMD vector, atomic, inline asm, and complex ABI cases are unsupported;
 - ARM32 remains design-compatible only and is not a hard v1 acceptance target.
 
 ## 10. Recommended Next Steps

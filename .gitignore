@@ -5,7 +5,19 @@ movfuscator/
 # Build outputs.
 build/
 build-llvm/
-artifacts/
+# Historical scratch artifact outputs stay local. The curated
+# artifacts/movfuscator_validation/ bundle is intentionally Git-trackable.
+artifacts/.DS_Store
+artifacts/basic*/
+artifacts/commit-*/
+artifacts/fp*/
+artifacts/hello/
+artifacts/inline-*/
+artifacts/memory_io_heap-*/
+artifacts/movf-*/
+artifacts/movfuscator-validation*/
+artifacts/prime/
+artifacts/tdd-*/
 
 # Python/test caches.
 .pytest_cache/

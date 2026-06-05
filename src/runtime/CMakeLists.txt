@@ -4,7 +4,14 @@
 add_library(mov_runtime_stubs STATIC
   mov_state.c
   mov_stubs.c
+  movlite_softfloat.c
   movlite_semantics.c
+  softfloat/softfloat.c
+)
+
+set_source_files_properties(softfloat/softfloat.c PROPERTIES
+  COMPILE_DEFINITIONS "FLOAT64=1;TRIM=0"
+  COMPILE_OPTIONS "-Wno-pointer-sign"
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")

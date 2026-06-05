@@ -4,6 +4,8 @@
 #include "ArmLiteISA.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -12,11 +14,20 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IRReader/IRReader.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include <cstdlib>
+
+#ifndef MOVLITE_DEFAULT_SOFTFLOAT_BC
+#define MOVLITE_DEFAULT_SOFTFLOAT_BC ""
+#endif
 
 using namespace llvm;
 
@@ -39,8 +50,73 @@ static void failUnsupported(Instruction &I, StringRef Reason) {
   report_fatal_error(StringRef(OS.str()), false);
 }
 
+static void failUnsupportedModule(StringRef Reason) {
+  std::string Message;
+  raw_string_ostream OS(Message);
+  OS << "aarch64-movlite-prepare unsupported IR: " << Reason;
+  report_fatal_error(StringRef(OS.str()), false);
+}
+
+static bool isSoftFloatApiFunctionName(StringRef Name) {
+  return StringSwitch<bool>(Name)
+      .Case("float_raise", true)
+      .Case("int32_to_float32", true)
+      .Case("int32_to_float64", true)
+      .Case("float32_to_int32", true)
+      .Case("float32_to_int32_round_to_zero", true)
+      .Case("float32_to_float64", true)
+      .Case("float32_round_to_int", true)
+      .Case("float32_add", true)
+      .Case("float32_sub", true)
+      .Case("float32_mul", true)
+      .Case("float32_div", true)
+      .Case("float32_rem", true)
+      .Case("float32_sqrt", true)
+      .Case("float32_eq", true)
+      .Case("float32_le", true)
+      .Case("float32_lt", true)
+      .Case("float32_eq_signaling", true)
+      .Case("float32_le_quiet", true)
+      .Case("float32_lt_quiet", true)
+      .Case("float32_is_nan", true)
+      .Case("float32_is_signaling_nan", true)
+      .Case("float64_to_int32", true)
+      .Case("float64_to_int32_round_to_zero", true)
+      .Case("float64_to_float32", true)
+      .Case("float64_round_to_int", true)
+      .Case("float64_add", true)
+      .Case("float64_sub", true)
+      .Case("float64_mul", true)
+      .Case("float64_div", true)
+      .Case("float64_rem", true)
+      .Case("float64_sqrt", true)
+      .Case("float64_eq", true)
+      .Case("float64_le", true)
+      .Case("float64_lt", true)
+      .Case("float64_eq_signaling", true)
+      .Case("float64_le_quiet", true)
+      .Case("float64_lt_quiet", true)
+      .Case("float64_is_nan", true)
+      .Case("float64_is_signaling_nan", true)
+      .Default(false);
+}
+
+static void rejectPreexistingSoftFloatReferences(Module &M) {
+  for (Function &F : M) {
+    if (!isSoftFloatApiFunctionName(F.getName()) || F.use_empty())
+      continue;
+    std::string Reason;
+    raw_string_ostream OS(Reason);
+    OS << "direct or address-taken SoftFloat helper cannot be strictly inlined: @"
+       << F.getName();
+    failUnsupportedModule(OS.str());
+  }
+}
+
 static bool hasUnsupportedType(Type *T) {
-  if (T->isFloatingPointTy() || T->isVectorTy())
+  if (T->isVectorTy())
+    return true;
+  if (T->isFloatingPointTy() && !T->isFloatTy() && !T->isDoubleTy())
     return true;
   if (auto *ArrayTy = dyn_cast<ArrayType>(T))
     return hasUnsupportedType(ArrayTy->getElementType());
@@ -50,6 +126,253 @@ static bool hasUnsupportedType(Type *T) {
         return true;
   }
   return false;
+}
+
+static Type *fpBitsType(Type *Ty) {
+  if (Ty->isFloatTy())
+    return Type::getInt32Ty(Ty->getContext());
+  if (Ty->isDoubleTy())
+    return Type::getInt64Ty(Ty->getContext());
+  return nullptr;
+}
+
+static Value *asFpBits(IRBuilder<> &Builder, Value *V) {
+  Type *BitsTy = fpBitsType(V->getType());
+  if (!BitsTy)
+    return V;
+  if (auto *CFP = dyn_cast<ConstantFP>(V)) {
+    APFloat APF = CFP->getValueAPF();
+    bool LosesInfo = false;
+    if (V->getType()->isFloatTy())
+      APF.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven,
+                  &LosesInfo);
+    else if (V->getType()->isDoubleTy())
+      APF.convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven,
+                  &LosesInfo);
+    APInt Bits = APF.bitcastToAPInt();
+    unsigned TargetBits = cast<IntegerType>(BitsTy)->getBitWidth();
+    if (Bits.getBitWidth() > TargetBits)
+      Bits = Bits.trunc(TargetBits);
+    else if (Bits.getBitWidth() < TargetBits)
+      Bits = Bits.zext(TargetBits);
+    return ConstantInt::get(BitsTy, Bits);
+  }
+  return Builder.CreateBitCast(V, BitsTy);
+}
+
+static Value *fromFpBits(IRBuilder<> &Builder, Value *V, Type *FpTy) {
+  Type *BitsTy = fpBitsType(FpTy);
+  if (!BitsTy)
+    return V;
+  if (V->getType() != BitsTy)
+    V = Builder.CreateIntCast(V, BitsTy, false);
+  return Builder.CreateBitCast(V, FpTy);
+}
+
+static Value *swapI64Words(IRBuilder<> &Builder, Value *V) {
+  Type *I64 = Type::getInt64Ty(Builder.getContext());
+  if (V->getType() != I64)
+    V = Builder.CreateIntCast(V, I64, false);
+  Value *LoToHi = Builder.CreateShl(V, ConstantInt::get(I64, 32));
+  Value *HiToLo = Builder.CreateLShr(V, ConstantInt::get(I64, 32));
+  return Builder.CreateOr(LoToHi, HiToLo);
+}
+
+static Value *asSoftFpBits(IRBuilder<> &Builder, Value *V) {
+  Value *Bits = asFpBits(Builder, V);
+  return V->getType()->isDoubleTy() ? swapI64Words(Builder, Bits) : Bits;
+}
+
+static Value *softBitsToFpBits(IRBuilder<> &Builder, Value *V, Type *FpTy) {
+  return FpTy->isDoubleTy() ? swapI64Words(Builder, V) : V;
+}
+
+static Value *fromSoftFpBits(IRBuilder<> &Builder, Value *V, Type *FpTy) {
+  return fromFpBits(Builder, softBitsToFpBits(Builder, V, FpTy), FpTy);
+}
+
+static bool hasSoftFloatApiUses(Module &M) {
+  for (Function &F : M)
+    if (isSoftFloatApiFunctionName(F.getName()) && !F.use_empty())
+      return true;
+  return false;
+}
+
+static std::string getSoftFloatBitcodePath() {
+  if (const char *Env = std::getenv("MOVLITE_SOFTFLOAT_BC"))
+    if (*Env)
+      return Env;
+  return MOVLITE_DEFAULT_SOFTFLOAT_BC;
+}
+
+static void failSoftFloatInlining(StringRef Reason) {
+  std::string Message;
+  raw_string_ostream OS(Message);
+  OS << "aarch64-movlite-prepare failed to strictly inline SoftFloat: "
+     << Reason;
+  report_fatal_error(StringRef(OS.str()), false);
+}
+
+static void collectSoftFloatDefinitions(Module &SoftM,
+                                        StringSet<> &FunctionNames,
+                                        StringSet<> &GlobalNames) {
+  for (Function &F : SoftM)
+    if (!F.isDeclaration() && F.hasName())
+      FunctionNames.insert(F.getName());
+  for (GlobalVariable &G : SoftM.globals())
+    if (!G.isDeclaration() && G.hasName())
+      GlobalNames.insert(G.getName());
+}
+
+static void markImportedSoftFloatForInlining(Module &M,
+                                             const StringSet<> &FunctionNames,
+                                             const StringSet<> &GlobalNames) {
+  for (const auto &Entry : FunctionNames) {
+    Function *F = M.getFunction(Entry.getKey());
+    if (!F || F->isDeclaration())
+      continue;
+    F->removeFnAttr(Attribute::NoInline);
+    F->removeFnAttr(Attribute::OptimizeNone);
+    F->addFnAttr(Attribute::AlwaysInline);
+    F->setLinkage(GlobalValue::InternalLinkage);
+    F->setVisibility(GlobalValue::DefaultVisibility);
+    F->setDSOLocal(true);
+  }
+
+  for (const auto &Entry : GlobalNames) {
+    GlobalVariable *G = M.getNamedGlobal(Entry.getKey());
+    if (!G || G->isDeclaration())
+      continue;
+    G->setLinkage(GlobalValue::PrivateLinkage);
+    G->setVisibility(GlobalValue::DefaultVisibility);
+    G->setDSOLocal(true);
+    G->setName(Twine("movlite_inline_") + G->getName());
+  }
+}
+
+static bool isImportedSoftFloatCall(CallBase *CB,
+                                    const StringSet<> &FunctionNames) {
+  Function *Callee = CB->getCalledFunction();
+  return Callee && !Callee->isDeclaration() &&
+         FunctionNames.contains(Callee->getName());
+}
+
+static void collectInitialSoftFloatCalls(Module &M,
+                                         const StringSet<> &FunctionNames,
+                                         SmallVectorImpl<CallBase *> &Worklist) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || FunctionNames.contains(F.getName()))
+      continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (CB && isImportedSoftFloatCall(CB, FunctionNames))
+        Worklist.push_back(CB);
+    }
+  }
+}
+
+static void inlineSoftFloatCalls(Module &M, const StringSet<> &FunctionNames) {
+  SmallVector<CallBase *, 256> Worklist;
+  collectInitialSoftFloatCalls(M, FunctionNames, Worklist);
+
+  unsigned InlineCount = 0;
+  while (!Worklist.empty()) {
+    CallBase *CB = Worklist.pop_back_val();
+    if (!CB || !CB->getParent() || !isImportedSoftFloatCall(CB, FunctionNames))
+      continue;
+
+    Function *Callee = CB->getCalledFunction();
+    InlineFunctionInfo IFI;
+    InlineResult Result =
+        InlineFunction(*CB, IFI, /*MergeAttributes=*/false,
+                       /*CalleeAAR=*/nullptr, /*InsertLifetime=*/false);
+    if (!Result.isSuccess()) {
+      std::string Reason;
+      raw_string_ostream OS(Reason);
+      OS << "could not inline @" << Callee->getName() << ": "
+         << Result.getFailureReason();
+      failSoftFloatInlining(OS.str());
+    }
+
+    for (CallBase *InlinedCB : IFI.InlinedCallSites)
+      if (InlinedCB && isImportedSoftFloatCall(InlinedCB, FunctionNames))
+        Worklist.push_back(InlinedCB);
+
+    ++InlineCount;
+    if (InlineCount > 100000)
+      failSoftFloatInlining("softfloat inlining exceeded 100000 call sites");
+  }
+}
+
+static void eraseUnusedSoftFloatFunctions(Module &M,
+                                          const StringSet<> &FunctionNames) {
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    SmallVector<Function *, 16> ToErase;
+    for (const auto &Entry : FunctionNames) {
+      Function *F = M.getFunction(Entry.getKey());
+      if (F && F->use_empty())
+        ToErase.push_back(F);
+    }
+    for (Function *F : ToErase) {
+      F->eraseFromParent();
+      Changed = true;
+    }
+  }
+}
+
+static void verifySoftFloatFunctionsRemoved(Module &M,
+                                            const StringSet<> &FunctionNames) {
+  for (const auto &Entry : FunctionNames) {
+    StringRef Name = Entry.getKey();
+    Function *F = M.getFunction(Name);
+    if (!F)
+      continue;
+
+    std::string Reason;
+    raw_string_ostream OS(Reason);
+    if (!F->isDeclaration())
+      OS << "SoftFloat function definition remains after inlining: @";
+    else if (!F->use_empty())
+      OS << "SoftFloat function use remains after inlining: @";
+    else
+      OS << "SoftFloat function declaration remains after inlining: @";
+    OS << Name;
+    failSoftFloatInlining(OS.str());
+  }
+}
+
+static void linkAndInlineSoftFloat(Module &M) {
+  std::string BitcodePath = getSoftFloatBitcodePath();
+  if (BitcodePath.empty())
+    failSoftFloatInlining(
+        "missing softfloat bitcode path; set MOVLITE_SOFTFLOAT_BC");
+
+  SMDiagnostic Err;
+  std::unique_ptr<Module> SoftM = parseIRFile(BitcodePath, Err, M.getContext());
+  if (!SoftM) {
+    std::string Message;
+    raw_string_ostream OS(Message);
+    OS << "could not parse " << BitcodePath << "\n";
+    Err.print("MovOnlyPass", OS);
+    failSoftFloatInlining(OS.str());
+  }
+
+  SoftM->setTargetTriple(M.getTargetTriple());
+  SoftM->setDataLayout(M.getDataLayout());
+
+  StringSet<> FunctionNames;
+  StringSet<> GlobalNames;
+  collectSoftFloatDefinitions(*SoftM, FunctionNames, GlobalNames);
+
+  if (Linker::linkModules(M, std::move(SoftM)))
+    failSoftFloatInlining("LLVM linker failed while importing softfloat bitcode");
+
+  markImportedSoftFloatForInlining(M, FunctionNames, GlobalNames);
+  inlineSoftFloatCalls(M, FunctionNames);
+  eraseUnusedSoftFloatFunctions(M, FunctionNames);
+  verifySoftFloatFunctionsRemoved(M, FunctionNames);
 }
 
 // 在 Module 中声明或获取 mov-only 运行时函数
@@ -135,6 +458,105 @@ static Function *getOrDeclareMovSrem(Module &M) {
                         Type::getInt32Ty(M.getContext())},
                        false),
       GlobalValue::ExternalLinkage, Name, &M);
+}
+
+static Function *getOrDeclareSoftBinary(Module &M, Type *FpTy,
+                                        Instruction::BinaryOps Opcode) {
+  const char *Name = nullptr;
+  if (FpTy->isFloatTy()) {
+    switch (Opcode) {
+    case Instruction::FAdd: Name = "float32_add"; break;
+    case Instruction::FSub: Name = "float32_sub"; break;
+    case Instruction::FMul: Name = "float32_mul"; break;
+    case Instruction::FDiv: Name = "float32_div"; break;
+    default: return nullptr;
+    }
+  } else if (FpTy->isDoubleTy()) {
+    switch (Opcode) {
+    case Instruction::FAdd: Name = "float64_add"; break;
+    case Instruction::FSub: Name = "float64_sub"; break;
+    case Instruction::FMul: Name = "float64_mul"; break;
+    case Instruction::FDiv: Name = "float64_div"; break;
+    default: return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+  if (Function *F = M.getFunction(Name))
+    return F;
+  Type *BitsTy = fpBitsType(FpTy);
+  return Function::Create(FunctionType::get(BitsTy, {BitsTy, BitsTy}, false),
+                          GlobalValue::ExternalLinkage, Name, &M);
+}
+
+static Function *getOrDeclareSoftFpCast(Module &M, StringRef Name,
+                                        Type *RetTy, ArrayRef<Type *> ArgTys) {
+  if (Function *F = M.getFunction(Name))
+    return F;
+  return Function::Create(FunctionType::get(RetTy, ArgTys, false),
+                          GlobalValue::ExternalLinkage, Name, &M);
+}
+
+static Function *getOrDeclareSoftCmpOp(Module &M, Type *FpTy,
+                                       StringRef Suffix) {
+  std::string Name;
+  if (FpTy->isFloatTy())
+    Name = std::string("float32_") + Suffix.str();
+  else if (FpTy->isDoubleTy())
+    Name = std::string("float64_") + Suffix.str();
+  else
+    return nullptr;
+  if (Function *F = M.getFunction(Name))
+    return F;
+  LLVMContext &C = M.getContext();
+  Type *BitsTy = fpBitsType(FpTy);
+  Type *I32 = Type::getInt32Ty(C);
+  return Function::Create(FunctionType::get(I32, {BitsTy, BitsTy}, false),
+                          GlobalValue::ExternalLinkage, Name, &M);
+}
+
+static Value *emitSoftCmpCall(IRBuilder<> &Builder, Module &M, Type *FpTy,
+                              StringRef Suffix, Value *L, Value *R) {
+  Function *Callee = getOrDeclareSoftCmpOp(M, FpTy, Suffix);
+  Value *Call = Builder.CreateCall(Callee,
+                                   {asSoftFpBits(Builder, L),
+                                    asSoftFpBits(Builder, R)});
+  return Builder.CreateICmpNE(Call,
+                              ConstantInt::get(Type::getInt32Ty(M.getContext()),
+                                               0));
+}
+
+static Value *emitSoftFcmp(IRBuilder<> &Builder, Module &M, FCmpInst *FC) {
+  Type *FpTy = FC->getOperand(0)->getType();
+  Value *L = FC->getOperand(0);
+  Value *R = FC->getOperand(1);
+  switch (FC->getPredicate()) {
+  case CmpInst::FCMP_OEQ:
+    return emitSoftCmpCall(Builder, M, FpTy, "eq", L, R);
+  case CmpInst::FCMP_UNE: {
+    Value *Eq = emitSoftCmpCall(Builder, M, FpTy, "eq", L, R);
+    return Builder.CreateNot(Eq);
+  }
+  case CmpInst::FCMP_OLT:
+    return emitSoftCmpCall(Builder, M, FpTy, "lt", L, R);
+  case CmpInst::FCMP_OLE:
+    return emitSoftCmpCall(Builder, M, FpTy, "le", L, R);
+  case CmpInst::FCMP_OGT:
+    return emitSoftCmpCall(Builder, M, FpTy, "lt", R, L);
+  case CmpInst::FCMP_OGE:
+    return emitSoftCmpCall(Builder, M, FpTy, "le", R, L);
+  default:
+    return nullptr;
+  }
+}
+
+static Value *emitFpNegBits(IRBuilder<> &Builder, Value *V) {
+  Type *BitsTy = fpBitsType(V->getType());
+  auto *IntTy = cast<IntegerType>(BitsTy);
+  APInt SignMask(IntTy->getBitWidth(), 0);
+  SignMask.setBit(IntTy->getBitWidth() - 1);
+  return Builder.CreateXor(asFpBits(Builder, V),
+                           ConstantInt::get(BitsTy, SignMask));
 }
 
 static Function *getOrDeclareMovIcmp(Module &M, CmpInst::Predicate Pred) {
@@ -428,23 +850,24 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
     const bool UseArmLite = isArmLiteTarget(TargetTriple);
     const bool UseInlineDispatch = useAArch64InlineDispatch(TargetTriple);
 
+    if (UseArmLite)
+      rejectPreexistingSoftFloatReferences(M);
+
     for (Function &F : M) {
       if (F.isDeclaration())
         continue;
 
       for (Instruction &I : instructions(F)) {
         if (hasUnsupportedType(I.getType()))
-          failUnsupported(I, "floating-point and vector values are outside v1");
+          failUnsupported(I, "SIMD vectors or unsupported floating-point widths are outside v2");
         for (Value *Op : I.operands())
           if (hasUnsupportedType(Op->getType()))
-            failUnsupported(I, "floating-point and vector operands are outside v1");
+            failUnsupported(I, "SIMD vectors or unsupported floating-point widths are outside v2");
         if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) || isa<FenceInst>(I))
           failUnsupported(I, "atomic operations are outside v1");
         if (auto *CB = dyn_cast<CallBase>(&I)) {
           if (isa<InlineAsm>(CB->getCalledOperand()))
             failUnsupported(I, "inline asm is outside v1");
-          if (!CB->getCalledFunction() && !isa<InlineAsm>(CB->getCalledOperand()))
-            failUnsupported(I, "indirect calls/function pointers are outside v1");
         }
       }
 
@@ -498,7 +921,56 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
         for (Instruction &I : make_early_inc_range(BB)) {
           IRBuilder<> Builder(&I);
 
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            Function *Called = CB->getCalledFunction();
+            if (UseArmLite && Called &&
+                Called->getName().starts_with("llvm.fmuladd.") &&
+                (CB->getType()->isFloatTy() || CB->getType()->isDoubleTy())) {
+              Type *FpTy = CB->getType();
+              Function *Mul = getOrDeclareSoftBinary(M, FpTy, Instruction::FMul);
+              Function *Add = getOrDeclareSoftBinary(M, FpTy, Instruction::FAdd);
+              Value *MulBits = Builder.CreateCall(
+                  Mul, {asSoftFpBits(Builder, CB->getArgOperand(0)),
+                        asSoftFpBits(Builder, CB->getArgOperand(1))});
+              Value *AddBits = Builder.CreateCall(
+                  Add, {MulBits, asSoftFpBits(Builder, CB->getArgOperand(2))});
+              Value *Result = fromSoftFpBits(Builder, AddBits, FpTy);
+              CB->replaceAllUsesWith(Result);
+              CB->eraseFromParent();
+              Changed = true;
+              continue;
+            }
+          }
+
+          if (auto *UO = dyn_cast<UnaryOperator>(&I)) {
+            if (UseArmLite && UO->getOpcode() == Instruction::FNeg &&
+                (UO->getType()->isFloatTy() || UO->getType()->isDoubleTy())) {
+              Type *FpTy = UO->getType();
+              Value *Bits = emitFpNegBits(Builder, UO->getOperand(0));
+              Value *Result = fromFpBits(Builder, Bits, FpTy);
+              UO->replaceAllUsesWith(Result);
+              UO->eraseFromParent();
+              Changed = true;
+              continue;
+            }
+          }
+
           if (BinaryOperator *BO = dyn_cast<BinaryOperator>(&I)) {
+            if (UseArmLite &&
+                (BO->getType()->isFloatTy() || BO->getType()->isDoubleTy())) {
+              Function *Callee =
+                  getOrDeclareSoftBinary(M, BO->getType(), BO->getOpcode());
+              if (!Callee)
+                failUnsupported(I, "unsupported floating-point binary operator");
+              Value *Call = Builder.CreateCall(
+                  Callee, {asSoftFpBits(Builder, BO->getOperand(0)),
+                           asSoftFpBits(Builder, BO->getOperand(1))});
+              Value *Result = fromSoftFpBits(Builder, Call, BO->getType());
+              BO->replaceAllUsesWith(Result);
+              BO->eraseFromParent();
+              Changed = true;
+              continue;
+            }
             if (BO->getType() != I32)
               continue;
             Value *L = BO->getOperand(0), *R = BO->getOperand(1);
@@ -554,6 +1026,113 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
               Changed = true;
             }
             continue;
+          }
+
+          if (auto *FC = dyn_cast<FCmpInst>(&I)) {
+            if (!UseArmLite)
+              continue;
+            Type *FpTy = FC->getOperand(0)->getType();
+            if (!FpTy->isFloatTy() && !FpTy->isDoubleTy())
+              failUnsupported(I, "unsupported floating-point comparison type");
+            Value *Cond = emitSoftFcmp(Builder, M, FC);
+            if (!Cond)
+              failUnsupported(I, "unsupported floating-point comparison predicate");
+            FC->replaceAllUsesWith(Cond);
+            FC->eraseFromParent();
+            Changed = true;
+            continue;
+          }
+
+          if (auto *CI = dyn_cast<CastInst>(&I)) {
+            if (UseArmLite) {
+              Type *SrcTy = CI->getSrcTy();
+              Type *DstTy = CI->getDestTy();
+              Type *I64 = Type::getInt64Ty(Ctx);
+              Value *Op = CI->getOperand(0);
+              Value *Result = nullptr;
+              switch (CI->getOpcode()) {
+              case Instruction::SIToFP:
+              case Instruction::UIToFP:
+                if (DstTy->isFloatTy() || DstTy->isDoubleTy()) {
+                  bool IsSigned = CI->getOpcode() == Instruction::SIToFP;
+                  unsigned SrcBits = SrcTy->getIntegerBitWidth();
+                  if (SrcBits > 64)
+                    failUnsupported(I, "integer-to-float source wider than 64 bits");
+                  if (!IsSigned && SrcBits > 32)
+                    failUnsupported(I, "unsigned integer-to-float source wider than 32 bits");
+                  StringRef Name = DstTy->isFloatTy() ? "int32_to_float32"
+                                                      : "int32_to_float64";
+                  Function *Callee = getOrDeclareSoftFpCast(
+                      M, Name, fpBitsType(DstTy), {I32});
+                  Value *Arg = Builder.CreateIntCast(Op, I32, IsSigned);
+                  Value *Bits = nullptr;
+                  if (IsSigned) {
+                    Bits = Builder.CreateCall(Callee, {Arg});
+                  } else {
+                    Value *Low31 = Builder.CreateAnd(
+                        Arg, ConstantInt::get(I32, 0x7fffffffU));
+                    Value *LowBits = Builder.CreateCall(Callee, {Low31});
+                    Value *HighBit = Builder.CreateICmpNE(
+                        Builder.CreateAnd(Arg, ConstantInt::get(I32, 0x80000000U)),
+                        ConstantInt::get(I32, 0));
+                    Value *Two31Bits = asSoftFpBits(
+                        Builder, ConstantFP::get(DstTy, 2147483648.0));
+                    Function *Add =
+                        getOrDeclareSoftBinary(M, DstTy, Instruction::FAdd);
+                    Value *HighBits =
+                        Builder.CreateCall(Add, {LowBits, Two31Bits});
+                    Bits = Builder.CreateSelect(HighBit, HighBits, LowBits);
+                  }
+                  Result = fromSoftFpBits(Builder, Bits, DstTy);
+                }
+                break;
+              case Instruction::FPToSI:
+              case Instruction::FPToUI:
+                if (SrcTy->isFloatTy() || SrcTy->isDoubleTy()) {
+                  if (!DstTy->isIntegerTy() ||
+                      DstTy->getIntegerBitWidth() > 32)
+                    failUnsupported(I, "float-to-integer destination wider than 32 bits");
+                  bool IsSigned = CI->getOpcode() == Instruction::FPToSI;
+                  StringRef Name = SrcTy->isFloatTy()
+                                       ? "float32_to_int32_round_to_zero"
+                                       : "float64_to_int32_round_to_zero";
+                  Function *Callee = getOrDeclareSoftFpCast(
+                      M, Name, I32, {fpBitsType(SrcTy)});
+                  Value *Call =
+                      Builder.CreateCall(Callee, {asSoftFpBits(Builder, Op)});
+                  Result = Builder.CreateIntCast(Call, DstTy, IsSigned);
+                }
+                break;
+              case Instruction::FPExt:
+                if (SrcTy->isFloatTy() && DstTy->isDoubleTy()) {
+                  Function *Callee = getOrDeclareSoftFpCast(
+                      M, "float32_to_float64", I64, {I32});
+                  Result = fromSoftFpBits(
+                      Builder,
+                      Builder.CreateCall(Callee, {asSoftFpBits(Builder, Op)}),
+                      DstTy);
+                }
+                break;
+              case Instruction::FPTrunc:
+                if (SrcTy->isDoubleTy() && DstTy->isFloatTy()) {
+                  Function *Callee = getOrDeclareSoftFpCast(
+                      M, "float64_to_float32", I32, {I64});
+                  Result = fromSoftFpBits(
+                      Builder,
+                      Builder.CreateCall(Callee, {asSoftFpBits(Builder, Op)}),
+                      DstTy);
+                }
+                break;
+              default:
+                break;
+              }
+              if (Result) {
+                CI->replaceAllUsesWith(Result);
+                CI->eraseFromParent();
+                Changed = true;
+                continue;
+              }
+            }
           }
 
           if (ICmpInst *IC = dyn_cast<ICmpInst>(&I)) {
@@ -745,6 +1324,11 @@ struct MovOnlyPass : public PassInfoMixin<MovOnlyPass> {
           }
         }
       }
+    }
+
+    if (UseArmLite && hasSoftFloatApiUses(M)) {
+      linkAndInlineSoftFloat(M);
+      Changed = true;
     }
 
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();

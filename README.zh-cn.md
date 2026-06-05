@@ -30,7 +30,7 @@
 # 将 LLVM 21.1.8 源码放到 llvm-project-21.1.8/ 后，应用 AArch64MovLite target 注册补丁
 git apply --unidiff-zero patches/llvm-21.1.8-aarch64movlite-target.patch
 
-# 如需跑 movfuscator validation 用例，将原版仓库 clone 到 movfuscator/
+# 可选：需要对比外部 validation 语料或使用原版编译器时，clone 原版仓库。
 git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
 ```
 
@@ -68,11 +68,16 @@ git clone https://github.com/xoreaxeaxeax/movfuscator movfuscator
   当前测试不依赖 Unicorn Engine，也不需要安装额外 CPU 模拟器；测试会在当前可运行的目标环境中执行生成的二进制，或通过静态检查 / C 语义测试验证。
   ```bash
   LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
-  MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
     python3 tests/run_movfuscator_tests.py
   ```
-  runner 会构建 reference 与 MovLite 两条路径，使用相同 stdin/argv，硬比较 stdout 和 process exit code。
-  ARM64 默认验证 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`；`crc32` 通过普通 integral pointer 的 unsigned ordered compare lowering 跑通。
+  runner 会构建 reference 与 MovLite 两条路径，使用相同 stdin/argv，硬比较 deterministic 用例的 stdout 和 process exit code。Floating-point v2 对 `3d` smoke、`ray3` 图像对比、两阶段 `gen_alu_test` 有显式特殊检查；`timesoftfloat` 会直接取址 SoftFloat 函数，因此是 strict-inline 预期排除项。
+  ARM64 默认验证 `hello`、`prime`、`arithmetic`、`crc32`、`hanoi`、`sudoku`、`nqueens`、`knight`、`e`、`pi`、`s2`、`mersenne`、`md5`；`crc32` 通过普通 integral pointer 的 unsigned ordered compare lowering 跑通。完整内置 ARM64 validation 与 scalar FP v2 集合可保留构建产物运行：
+  ```bash
+  TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+    python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
+  ```
+  `artifacts/movfuscator_validation/` 是有意可提交的 curated artifact bundle，方便第三方直接查看 IR、AArch64MovLite 汇编、二进制和输出结果。
 
 - **设计与实现**
   阅读 [docs/DESIGN.md](docs/DESIGN.md) 了解方案与阶段；阅读 [docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md](docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md) 查看 v1 实现汇总；代码在 `src/`。

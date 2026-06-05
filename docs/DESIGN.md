@@ -279,6 +279,8 @@ v1 only commits to `-O0` LLVM IR. The current transform range is:
 | signed/unsigned integer `icmp` | AArch64MovLite expands directly to IR `icmp` |
 | pointer `eq/ne` | AArch64MovLite expands directly to IR `icmp` |
 | ordinary integral pointer `ult/ule/ugt/uge` | AArch64MovLite emits `ptrtoint` to intptr, then unsigned integer `icmp` |
+| scalar `float`/`double` arithmetic | engineering v2 bitcasts operands to integer bit patterns, temporarily lowers through committed SoftFloat primitives such as `float32_add`/`float64_add`, strictly inlines imported SoftFloat bitcode before `llc`, and expands `fneg` as a sign-bit xor |
+| scalar FP casts/comparisons | engineering v2 lowers through SoftFloat primitives such as `float32_to_int32_round_to_zero`, `float32_to_float64`, `float32_eq/lt/le`, then eliminates those function calls through strict inlining; external ABI materialization remains native |
 | `br` | AArch64MovLite inline-asm block-id dispatch |
 | `switch` | AArch64MovLite inline-asm block-id dispatch |
 
@@ -312,13 +314,14 @@ Hard v1 target:
 
 v1 explicitly rejects these in the pass:
 
-- floating point
-- vectors
+- LLVM SIMD vectors
+- floating-point widths other than scalar `float`/`double`
 - atomics
 - inline asm
-- function pointers / indirect calls
 - signed or non-integral pointer ordered comparisons
 - scenarios that need full struct/union/bitfield ABI semantics
+
+Engineering v2 permits ordinary indirect calls as ABI scaffolding. Direct SoftFloat API references and function-pointer benchmarks such as `timesoftfloat` are outside strict-inline scope. It also supports C aggregate structs containing scalar floats, such as the `ray`/`ray3`/`3d` validation `vector` structs; this does not imply SIMD vector support.
 
 ### 9.5 Execution Comparison
 

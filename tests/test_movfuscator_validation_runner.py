@@ -19,6 +19,18 @@ ARM64_BUILTIN_CASES = [
     "md5",
 ]
 
+ARM64_FP_V2_CASES = [
+    "float",
+    "float_reg_spill",
+    "mandelbrot",
+    "sin",
+    "ray",
+    "ray3",
+    "3d",
+    "timesoftfloat",
+    "gen_alu_test",
+]
+
 
 def load_runner_module():
     tests_dir = os.path.dirname(__file__)
@@ -55,6 +67,95 @@ def test_default_validation_dir_uses_builtin_cases(monkeypatch):
     )
     for case in ARM64_BUILTIN_CASES:
         assert os.path.isfile(os.path.join(validation_dir, f"{case}.c"))
+
+
+def test_builtin_validation_dir_contains_fp_v2_cases(monkeypatch):
+    runner = load_runner_module()
+    monkeypatch.delenv("MOVFUSCATOR", raising=False)
+
+    validation_dir = runner.get_movfuscator_validation()
+
+    for case in ARM64_FP_V2_CASES:
+        assert os.path.isfile(os.path.join(validation_dir, f"{case}.c"))
+
+
+def test_all_arm64_option_expands_default_and_fp_v2_cases(monkeypatch):
+    runner = load_runner_module()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_movfuscator_tests.py", "--all-arm64", "-o", "artifacts/movfuscator_validation"],
+    )
+
+    output_dir, cases = runner.parse_args()
+
+    assert output_dir == os.path.abspath("artifacts/movfuscator_validation")
+    assert cases == ARM64_BUILTIN_CASES + ARM64_FP_V2_CASES
+
+
+def test_fp_v2_cases_and_legacy_flags_are_declared():
+    runner = load_runner_module()
+
+    assert runner.ARM64_FP_V2_CASES == ARM64_FP_V2_CASES
+    assert (
+        runner.expected_failure_reason("timesoftfloat", "arm64-apple-macosx")
+        == "SoftFloat helper cannot be strictly inlined"
+    )
+    assert "-std=gnu89" in runner.get_legacy_cflags()
+    assert "-Wno-implicit-int" in runner.get_legacy_cflags()
+    assert "-Wno-implicit-function-declaration" in runner.get_legacy_cflags()
+    assert "-ffp-contract=off" in runner.get_legacy_cflags()
+
+
+def test_special_case_modes_are_explicit():
+    runner = load_runner_module()
+
+    assert runner.special_case_mode("float") is None
+    assert runner.special_case_mode("ray3") == "stdout_and_file"
+    assert runner.special_case_mode("3d") == "smoke"
+    assert runner.special_case_mode("timesoftfloat") == "timing_shape"
+    assert runner.special_case_mode("gen_alu_test") == "generated_alu"
+
+
+def test_prepare_case_source_patches_ray_main_signature(tmp_path):
+    runner = load_runner_module()
+    src = tmp_path / "ray.c"
+    src.write_text("int main(int argc, char *argv){ return argc; }\n", encoding="utf-8")
+
+    prepared = runner.prepare_case_source("ray", str(src), str(tmp_path))
+
+    assert prepared != str(src)
+    assert "int main(int argc, char **argv)" in open(prepared, encoding="utf-8").read()
+
+
+def test_prepared_ir_rejects_movlite_soft_helper_calls():
+    runner = load_runner_module()
+
+    ok, msg = runner.check_no_movlite_soft_helpers_from_ir(
+        "declare i32 @movlite_soft_f32_add(i32, i32)\n"
+        "%r = call i32 @movlite_soft_f32_add(i32 %a, i32 %b)\n",
+        "case_mov.ll",
+    )
+
+    assert not ok
+    assert "movlite_soft_f32_add" in msg
+
+
+def test_prepared_ir_rejects_softfloat_primitive_calls_and_declarations():
+    runner = load_runner_module()
+
+    ok, msg = runner.check_no_softfloat_helpers_from_ir(
+        "declare i32 @float32_add(i32, i32)\n"
+        "declare i64 @float64_add(i64, i64)\n"
+        "declare void @float_raise(i32)\n"
+        "%r = call i32 @float32_add(i32 %a, i32 %b)\n",
+        "case_mov.ll",
+    )
+
+    assert not ok
+    assert "float32_add" in msg
+    assert "float64_add" in msg
+    assert "float_raise" in msg
 
 
 def test_arm64_validation_runner_defaults_pass_with_crc32():

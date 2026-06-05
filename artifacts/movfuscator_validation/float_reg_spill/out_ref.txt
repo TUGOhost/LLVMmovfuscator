@@ -1,0 +1,2 @@
+0.025000 == 0.025000
+float spill passed.

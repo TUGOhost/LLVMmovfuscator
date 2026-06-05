@@ -26,6 +26,10 @@ python3 tests/run_basic_c_tests.py
 TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
   python3 tests/run_movfuscator_tests.py
 
+# Full built-in ARM64 set, preserving reviewable artifacts
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
+
 # Full pytest run; requires complete build outputs and a runnable target environment
 python3 -m pytest tests/ -v
 ```
@@ -56,11 +60,18 @@ TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
 
 # Explicit cases, corresponding to tests/cases/movfuscator_validation/<name>.c
 python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi sudoku nqueens knight e pi s2 mersenne md5
+
+# Full built-in ARM64 validation plus scalar floating-point v2 cases
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
 ```
 
 - **Meaningful pass criterion:** treat **prime** as the key signal. A passing `hello` only proves a smoke path; that binary is not meaningfully rewritten by the mov-only pipeline.
 - **prime:** ARM32/ARM64 use the **arm-lite dispatch loop model** (block ID + jump table), avoiding SIGBUS from BlockAddress. For native **ARM64** tests, use `TARGET=arm64-apple-macosx`; for **x86_64** verification, use `TARGET=x86_64-apple-macosx`. The script can build an x86_64 runtime and run through `arch -x86_64`; on ARM Macs, Rosetta x86_64 `prime` is slower, so the runner gives it a longer timeout.
 - **ARM64 default validation set:** `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`, `sudoku`, `nqueens`, `knight`, `e`, `pi`, `s2`, `mersenne`, `md5`. `crc32` passes through unsigned ordered pointer comparison lowering for ordinary integral pointers; `hanoi` and `knight` use longer per-case timeouts.
+- **Scalar FP v2 validation:** the built-in validation subset includes `float`, `float_reg_spill`, `mandelbrot`, `sin`, `ray`, `ray3`, `3d`, `timesoftfloat`, and `gen_alu_test`. `ray.c` is patched in a temporary copy for its legacy `main(int,char*)` signature. `timesoftfloat` directly takes SoftFloat function addresses and is treated as an expected strict-inline exclusion.
+- **Special FP checks:** `ray3` compares both stdout and `image.ppm`; `3d` links `-lncurses` and uses bounded startup smoke because it is an infinite interactive loop; `gen_alu_test` first generates C, then compiles/runs the generated ALU test and fails if output contains `FAIL`.
+- **Review artifacts:** `artifacts/movfuscator_validation/` is the only committed artifact bundle. It contains per-case IR, prepared IR, AArch64MovLite assembly, binaries where available, captured stdout/reference output, and an artifact manifest for third-party reverse-engineering review.
 - **Old-style C cases:** the built-in copies of `e`, `pi`, `s2`, `mersenne`, and `md5` preserve the original validation logic but use explicit `int main` so modern Clang accepts them.
 - Optional environment variables: `LLVM_BIN`, `BUILD`, `MOVFUSCATOR`, `TARGET`, and `MOV_PASS`; see the script header for details.
 
@@ -74,7 +85,7 @@ python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi sudoku
 | **cases/basic_c/** | Basic C coverage cases owned by `tests/`. |
 | **cases/movfuscator_validation/** | Committed movfuscator validation subset used by default. |
 | **movlite_asm_verifier.py** | AArch64MovLite assembly constraint checker. |
-| **movlite_symbol_check.py** | Post-link binary helper-symbol checker. |
+| **movlite_symbol_check.py** | Post-link binary helper-symbol checker for `__mov_*` and SoftFloat functions. |
 | **run_basic_c_tests.py** | Reference execution vs MovLite pipeline comparison for basic C cases. |
 | **run_movfuscator_tests.py** | LLVM-mov pipeline tests using the built-in or external movfuscator validation C cases. |
 | **test_basic_c_runner.py** | Pytest coverage for the basic C runner and symbol/assembly checks. |
