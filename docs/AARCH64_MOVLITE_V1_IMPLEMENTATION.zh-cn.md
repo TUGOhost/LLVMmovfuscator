@@ -153,6 +153,18 @@ pass 名称：
 - 普通 integral pointer 的 `ult/ule/ugt/uge` -> `ptrtoint` 到 intptr 后执行 unsigned integer `icmp`
 - mixed pointer/integer compare 明确不支持
 
+Engineering v2 scalar floating point：
+
+| IR | AArch64MovLite v2 lowering |
+|----|----------------------------|
+| `fadd/fsub/fmul/fdiv` over `float`/`double` | bitcast 为整数 bit-pattern，临时调用 `float32_add`/`float64_add` 等 SoftFloat primitive，并在输出前内联导入的 SoftFloat bitcode |
+| `fneg` over `float`/`double` | 在 IR 中展开为 IEEE bit-pattern 的符号位 xor |
+| `fcmp oeq/une/olt/ole/ogt/oge` | 临时使用 SoftFloat `eq`/`lt`/`le` primitive，并在 IR 中组合谓词；strict inline 会消除 primitive 调用 |
+| `sitofp/uitofp/fptosi/fptoui/fpext/fptrunc` | 通过 `int32_to_float32`、`float32_to_int32_round_to_zero`、`float32_to_float64`、`float64_to_float32` 等 SoftFloat conversion primitive 降低后内联 |
+| `llvm.fmuladd.*` | 降为 SoftFloat primitive-backed multiply 加 primitive-backed add，然后内联两个 primitive body |
+
+v2 runtime 在 `src/runtime/softfloat/` 提交 SoftFloat-derived 源码。CMake 会构建 `build/pass/softfloat_movlite.bc`，`MovOnlyPass` 在需要 scalar FP lowering 的模块中链接该 bitcode、强制内联导入函数，并在写出 prepared IR 前删除导入函数体。可用 `MOVLITE_SOFTFLOAT_BC` 覆盖 bitcode 路径。`movlite_soft_*` wrapper 符号仍作为 runtime ABI/单测入口保留，但 `MovOnlyPass` 不再生成对它们的调用；validation runner 会拒绝 prepared AArch64MovLite IR 中残留的 `movlite_soft_*` 或 SoftFloat 函数调用/声明，并拒绝最终 binary 中的 SoftFloat 函数符号。runtime/helper/libc/ABI 代码仍属于工程 scaffolding，不要求满足 strict ARM-Lite whitelist。直接调用 `float64_*` 时，pass 会在 SoftFloat ABI 边界交换两个 32-bit word，因为 SoftFloat 的 `{high, low}` aggregate ABI 顺序与 IEEE `double` bit 顺序不同。用户程序直接调用或取址 SoftFloat API（例如 `timesoftfloat`）不属于 strict-inline 范围。
+
 ### 4.3 控制流 lowering
 
 ARM-Lite 控制流使用 per-function block table 与 block id：
@@ -192,13 +204,14 @@ Mach-O 上如果 pass 完全删除原 CFG edge，`blockaddress` 可能被 llc �
 
 pass 会对以下 IR 明确报错：
 
-- floating-point
-- vector
+- LLVM SIMD vector
+- scalar `float`/`double` 以外的 FP 宽度
 - atomic
 - inline asm
-- function pointer / indirect call
 - signed 或 non-integral pointer ordered compare
 - 需要完整 struct/union/bitfield ABI 语义的场景
+
+Engineering v2 允许普通 indirect call 作为 ABI scaffolding。直接 SoftFloat API 引用和 `timesoftfloat` 这类函数指针 benchmark 不属于 strict-inline 支持范围。包含 scalar float 字段的 C aggregate struct 会按普通 ABI scaffolding 处理；这不同于 LLVM SIMD vector 支持。
 
 ## 5. runtime ABI
 
@@ -429,7 +442,8 @@ stdout capture
 - `.s -> clang link -> native arm64 executable` 路径跑通；
 - basic C suite 全部通过双轨执行比对；
 - `hello/prime/arithmetic` 全部通过双轨执行比对；
-- runner 会检查残留 dispatch helper call、unresolved block table entry 与最终 binary 中的 `__mov_*` helper 符号。
+- 当 `MOVFUSCATOR` 指向本地完整 validation 树时，scalar FP v2 strict-inline 验证通过 `float`、`float_reg_spill`、`mandelbrot`、`sin`、`ray`、`ray3`、`3d` 与两阶段 `gen_alu_test`；`timesoftfloat` 因直接取址 SoftFloat 函数而排除；
+- runner 会检查残留 dispatch helper call、unresolved block table entry、最终 binary 中的 `__mov_*` helper 符号与 SoftFloat 函数符号。
 
 仍未完成或属于后续阶段：
 
@@ -438,7 +452,7 @@ stdout capture
 - AArch64MovLite target 当前复用 AArch64 backend，没有自定义 SelectionDAG/GlobalISel lowering；
 - `llc -filetype=obj` 只是阶段性尝试，不是 v1 硬路径；
 - `-O0` 是唯一承诺路径；`-O2`/`-O3` 不作为混淆或语义正确性验收；
-- 不支持 float、vector、atomic、inline asm、function pointer、复杂 ABI 场景；
+- 不支持 SIMD vector、atomic、inline asm、复杂 ABI 场景；
 - ARM32 仅保留设计兼容，未作为 v1 硬验收。
 
 ## 10. 后续建议

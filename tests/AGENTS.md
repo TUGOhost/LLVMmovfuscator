@@ -43,6 +43,8 @@
 - The runner defaults to the committed subset in `tests/cases/movfuscator_validation/`; set `MOVFUSCATOR=/path/to/movfuscator` only when comparing against an external reference tree.
 - Movfuscator validation cases such as `crc32` and `hanoi` resolve to `tests/cases/movfuscator_validation/<case>.c` unless `MOVFUSCATOR` overrides the source root.
 - With `TARGET=arm64-apple-macosx`, no-argument runs default to `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`, `sudoku`, `nqueens`, `knight`, `e`, `pi`, `s2`, `mersenne`, and `md5`.
+- Use `--all-arm64` when validating the complete built-in ARM64 set, including scalar FP v2 cases: `float`, `float_reg_spill`, `mandelbrot`, `sin`, `ray`, `ray3`, `3d`, `timesoftfloat`, and `gen_alu_test`.
+- `artifacts/movfuscator_validation/` is intentionally Git-trackable and preserves the curated movfuscator validation outputs for third-party reverse-engineering analysis; keep other scratch artifact directories ignored.
 - `hello` is a smoke case only. Treat `prime` as the meaningful integration check for control-flow correctness.
 - `crc32` is part of the ARM64 passing default set; it depends on unsigned ordered pointer compare lowering for ordinary integral pointers.
 - `hanoi` uses the original default height 8 and has a longer per-case timeout.
@@ -66,7 +68,7 @@
 python3 -m pytest tests/test_movlite_asm_verifier.py tests/test_movlite_semantics.py -v
 python3 tests/run_basic_c_tests.py
 TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py
-TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py -o artifacts
+TARGET=arm64-apple-macosx python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
 python3 -m pytest tests/ -v
 ```
 

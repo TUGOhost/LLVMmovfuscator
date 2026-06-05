@@ -16,8 +16,14 @@ from movlite_asm_verifier import CORE_BEGIN, CORE_END, check_movlite_asm_path
 from movlite_symbol_check import (
     check_no_mov_helper_symbols,
     check_no_mov_helper_symbols_from_nm,
+    check_no_softfloat_helper_symbols,
 )
-from run_movfuscator_tests import get_build_dir, get_clang_include_args, get_llvm_bin
+from run_movfuscator_tests import (
+    check_no_softfloat_helpers,
+    get_build_dir,
+    get_clang_include_args,
+    get_llvm_bin,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -191,6 +197,9 @@ def _test_one_case_in_dir(
     )
     if not ok:
       return False, f"aarch64-movlite-prepare failed: {out}{err}"
+    ok_check, check_msg = check_no_softfloat_helpers(mov_ir)
+    if not ok_check:
+      return False, check_msg
 
     ok, out, err, _ = run_cmd(
         [
@@ -241,6 +250,9 @@ def _test_one_case_in_dir(
     if not ok:
       return False, f"movlite link failed: {out}{err}"
     ok_check, check_msg = check_no_mov_helper_symbols(mov_bin, llvm_bin=clang.parent)
+    if not ok_check:
+      return False, f"movlite binary check failed: {check_msg}"
+    ok_check, check_msg = check_no_softfloat_helper_symbols(mov_bin, llvm_bin=clang.parent)
     if not ok_check:
       return False, f"movlite binary check failed: {check_msg}"
 

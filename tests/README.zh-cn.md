@@ -26,6 +26,10 @@ python3 tests/run_basic_c_tests.py
 TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
   python3 tests/run_movfuscator_tests.py
 
+# 完整内置 ARM64 集合，并保留可分析产物
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
+
 # 全量 pytest；需要完整 build 产物与可运行目标环境
 python3 -m pytest tests/ -v
 ```
@@ -56,11 +60,18 @@ TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
 
 # 指定用例（对应 tests/cases/movfuscator_validation/<名>.c）
 python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi sudoku nqueens knight e pi s2 mersenne md5
+
+# 完整内置 ARM64 validation 与 scalar floating-point v2 用例
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
 ```
 
 - **有效测试标准**：以 **prime 通过** 为准。hello 因对应二进制未被 mov-only 真正改写，通过不代表控制流正确。
 - **prime**：ARM32/ARM64 使用 **arm-lite 调度循环模型**（block ID + 跳转表），避免 BlockAddress 导致的 SIGBUS。在 **ARM64** 本机测试可设 `TARGET=arm64-apple-macosx`；在 **x86_64** 上验证时可设 `TARGET=x86_64-apple-macosx`，脚本会自动编译 x86_64 runtime 并用 `arch -x86_64` 运行；在 ARM Mac 上通过 Rosetta 跑 x86_64 的 prime 较慢，脚本对 prime 使用更长超时。
 - **ARM64 默认验证集**：`hello`、`prime`、`arithmetic`、`crc32`、`hanoi`、`sudoku`、`nqueens`、`knight`、`e`、`pi`、`s2`、`mersenne`、`md5`。`crc32` 通过普通 integral pointer 的 unsigned ordered compare lowering 跑通；`hanoi` 与 `knight` 使用更长的单用例超时。
+- **Scalar FP v2 验证**：内置 validation 子集包含 `float`、`float_reg_spill`、`mandelbrot`、`sin`、`ray`、`ray3`、`3d`、`timesoftfloat`、`gen_alu_test`。`ray.c` 的旧式 `main(int,char*)` 签名会在临时副本中修正。`timesoftfloat` 会直接取址 SoftFloat 函数，因此作为 strict-inline 预期排除项处理。
+- **特殊 FP 检查**：`ray3` 同时比较 stdout 与 `image.ppm`；`3d` 链接 `-lncurses` 并使用限时启动 smoke，因为它是无限交互循环；`gen_alu_test` 先生成 C，再把生成的 ALU 测试经 MovLite 编译运行，输出包含 `FAIL` 即失败。
+- **可分析产物**：`artifacts/movfuscator_validation/` 是唯一提交的 artifact bundle，包含各用例的原始 IR、prepared IR、AArch64MovLite 汇编、可用二进制、stdout/reference 输出，以及供第三方反编译分析使用的 manifest。
 - **旧式 C 用例**：内置的 `e`、`pi`、`s2`、`mersenne`、`md5` 保留原始验证逻辑，但改为显式 `int main`，以便现代 Clang 接受。
 - 可选环境变量：`LLVM_BIN`、`BUILD`、`MOVFUSCATOR`、`TARGET`、`MOV_PASS`，见脚本头部注释。
 
@@ -74,7 +85,7 @@ python3 tests/run_movfuscator_tests.py hello prime arithmetic crc32 hanoi sudoku
 | **cases/basic_c/** | `tests/` 自带的 basic C 覆盖用例。 |
 | **cases/movfuscator_validation/** | 默认使用的 movfuscator validation 子集。 |
 | **movlite_asm_verifier.py** | AArch64MovLite 汇编约束检查器。 |
-| **movlite_symbol_check.py** | 链接后二进制 helper 符号检查。 |
+| **movlite_symbol_check.py** | 链接后二进制 `__mov_*` 和 SoftFloat 函数符号检查。 |
 | **run_basic_c_tests.py** | basic C 用例的参考执行与 MovLite 流水线对比。 |
 | **run_movfuscator_tests.py** | 使用内置或外部 movfuscator validation C 用例测试 LLVM-mov 流水线。 |
 | **test_basic_c_runner.py** | basic C runner 与符号/汇编检查的 pytest 覆盖。 |

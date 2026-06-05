@@ -29,6 +29,78 @@ def compile_and_run(tmp_path, source):
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
+def compile_and_run_runtime_sources(tmp_path, source, runtime_sources, cflags=None):
+    test_c = tmp_path / "runtime_test.c"
+    exe = tmp_path / "runtime_test"
+    test_c.write_text(textwrap.dedent(source), encoding="utf-8")
+    cmd = [
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I",
+        os.path.join(REPO_ROOT, "src", "runtime"),
+        str(test_c),
+    ]
+    if cflags:
+        cmd.extend(cflags)
+    cmd.extend(os.path.join(REPO_ROOT, "src", "runtime", src) for src in runtime_sources)
+    cmd.extend(["-o", str(exe)])
+    built = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+    assert built.returncode == 0, built.stdout + built.stderr
+    ran = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_softfloat_wrappers_preserve_ieee_bit_patterns(tmp_path):
+    compile_and_run_runtime_sources(
+        tmp_path,
+        r'''
+        #include "movlite_softfloat.h"
+
+        #include <stdint.h>
+        #include <stdio.h>
+
+        #define CHECK(expr) do { \
+          if (!(expr)) { \
+            fprintf(stderr, "check failed: %s at line %d\n", #expr, __LINE__); \
+            return 1; \
+          } \
+        } while (0)
+
+        int main(void) {
+          uint32_t ten = 0x41200000u;
+          uint32_t three = 0x40400000u;
+          CHECK(movlite_soft_f32_add(ten, three) == 0x41500000u);
+          CHECK(movlite_soft_f32_sub(ten, three) == 0x40e00000u);
+          CHECK(movlite_soft_f32_mul(ten, three) == 0x41f00000u);
+          CHECK(movlite_soft_f32_to_i32(ten) == 10);
+          CHECK(movlite_soft_i32_to_f32(10) == ten);
+          CHECK(movlite_soft_f32_cmp(ten, three, MOVLITE_SOFT_FCMP_OGT) == 1);
+          CHECK(movlite_soft_f32_cmp(ten, three, MOVLITE_SOFT_FCMP_OLE) == 0);
+
+          uint64_t d_two = UINT64_C(0x4000000000000000);
+          uint64_t d_four = UINT64_C(0x4010000000000000);
+          CHECK(movlite_soft_f64_add(d_two, d_two) == d_four);
+          CHECK(movlite_soft_f64_to_i32(d_four) == 4);
+          CHECK(movlite_soft_i32_to_f64(4) == d_four);
+          CHECK(movlite_soft_f64_cmp(d_four, d_two, MOVLITE_SOFT_FCMP_OGT) == 1);
+          return 0;
+        }
+        ''',
+        ["movlite_softfloat.c", "softfloat/softfloat.c"],
+        [
+            "-DFLOAT64=1",
+            "-DTRIM=0",
+            "-Wno-sign-compare",
+            "-Wno-unused-but-set-variable",
+            "-Wno-unused-variable",
+            "-Wno-pointer-sign",
+        ],
+    )
+
+
 def test_value_abi_equality_gating_vpc_tables_vm_and_external_request(tmp_path):
     compile_and_run(
         tmp_path,

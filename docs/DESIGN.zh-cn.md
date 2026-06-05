@@ -277,6 +277,8 @@ v1 只承诺 `-O0` LLVM IR，转换范围如下：
 | signed/unsigned integer `icmp` | AArch64MovLite 直接展开为 IR `icmp` |
 | pointer `eq/ne` | AArch64MovLite 直接展开为 IR `icmp` |
 | 普通 integral pointer `ult/ule/ugt/uge` | AArch64MovLite 先 `ptrtoint` 到 intptr，再执行 unsigned integer `icmp` |
+| scalar `float`/`double` 算术 | engineering v2 将操作数 bitcast 为整数 bit-pattern，临时通过 `float32_add`/`float64_add` 等 SoftFloat primitive 降低，在 `llc` 前严格内联导入的 SoftFloat bitcode；`fneg` 展开为符号位 xor |
+| scalar FP cast/compare | engineering v2 通过 `float32_to_int32_round_to_zero`、`float32_to_float64`、`float32_eq/lt/le` 等 SoftFloat primitive 降低，再通过 strict inline 消除这些函数调用；外部 ABI materialization 仍使用 native scaffolding |
 | `br` | AArch64MovLite inline asm block-id dispatch |
 | `switch` | AArch64MovLite inline asm block-id dispatch |
 
@@ -310,13 +312,14 @@ v1 硬目标：
 
 v1 明确不支持并在 pass 中报错：
 
-- float
-- vector
+- LLVM SIMD vector
+- scalar `float`/`double` 以外的 FP 宽度
 - atomic
 - inline asm
-- function pointer / indirect call
 - signed 或 non-integral pointer ordered compare
 - 需要完整 struct/union/bitfield ABI 语义的场景
+
+Engineering v2 允许普通 indirect call 作为 ABI scaffolding。直接 SoftFloat API 引用和 `timesoftfloat` 这类函数指针 benchmark 不属于 strict-inline 范围。包含 scalar float 字段的 C aggregate struct（例如 `ray`/`ray3`/`3d` validation 中的 `vector` struct）按普通 ABI/内存语义支持；这不表示支持 LLVM SIMD vector。
 
 ### 9.5 执行比对
 

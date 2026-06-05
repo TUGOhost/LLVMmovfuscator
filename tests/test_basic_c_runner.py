@@ -24,6 +24,7 @@ def test_basic_c_runner_has_cases():
         "int_arith.c",
         "memory_io_heap.c",
         "pointer_order.c",
+        "scalar_fp.c",
     ]
 
 
@@ -45,6 +46,26 @@ def test_basic_c_runner_passes_int_arith():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS  int_arith" in result.stdout
+
+
+def test_basic_c_runner_passes_scalar_fp_without_softfloat_symbols():
+    env = os.environ.copy()
+    repo = os.path.dirname(os.path.dirname(__file__))
+    env.setdefault("LLVM_BIN", os.path.join(repo, "build-llvm", "bin"))
+    result = subprocess.run(
+        [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "run_basic_c_tests.py"),
+            "scalar_fp",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS  scalar_fp" in result.stdout
 
 
 def test_movlite_asm_check_rejects_dispatch_helper_calls(tmp_path):
@@ -85,3 +106,25 @@ def test_movlite_binary_check_rejects_linked_mov_helper_symbols():
     ok, msg = movf.check_no_mov_helper_symbols_from_nm(nm_output, "case_mov")
     assert not ok
     assert "__mov_icmp_eq" in msg
+
+
+def test_softfloat_binary_check_rejects_linked_softfloat_symbols():
+    symbols = load_runner_module("movlite_symbol_check")
+    nm_output = "\n".join(
+        [
+            "0000000100003000 T _float32_add",
+            "0000000100003020 T _float64_to_float32",
+            "0000000100003040 T _float_raise",
+            "0000000100003060 T _main",
+        ]
+    )
+
+    ok, msg = symbols.check_no_softfloat_helper_symbols_from_nm(
+        nm_output,
+        "case_movlite",
+    )
+
+    assert not ok
+    assert "float32_add" in msg
+    assert "float64_to_float32" in msg
+    assert "float_raise" in msg

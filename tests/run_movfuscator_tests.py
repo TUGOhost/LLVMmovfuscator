@@ -11,6 +11,7 @@
                   不设置时使用仓库内置 tests/cases/movfuscator_validation/。
   TARGET       — 强制 clang/opt 目标（如 arm64-apple-macosx、x86_64-apple-macosx），不设则用默认 triple。
   MOV_PASS     — opt pass 名称，默认 arm64/aarch64 用 aarch64-movlite-prepare，其它目标用 mov-only。
+  MOVLITE_SOFTFLOAT_BC — 可选 SoftFloat bitcode 覆盖路径；默认使用 build/pass/softfloat_movlite.bc。
 
 用法：
   python3 tests/run_movfuscator_tests.py [选项] [用例名...]
@@ -21,6 +22,7 @@
 
 选项：
   -o DIR, --output-dir DIR  将每个用例的编译产物写入 DIR/<用例名>/，不删除，便于查看 .ll、可执行文件等。
+  --all-arm64              运行 ARM64 默认用例和 scalar FP v2 用例的完整内置列表。
 示例：
   python3 tests/run_movfuscator_tests.py -o ./artifacts hello
   TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_movfuscator_tests.py
@@ -39,6 +41,8 @@ from movlite_asm_verifier import CORE_BEGIN, CORE_END, check_movlite_asm_path
 from movlite_symbol_check import (
     check_no_mov_helper_symbols,
     check_no_mov_helper_symbols_from_nm,
+    check_no_softfloat_helper_symbols,
+    SOFTFLOAT_HELPER_SYMBOL_RE,
 )
 
 # 仓库根与 tests 目录
@@ -63,15 +67,44 @@ ARM64_DEFAULT_CASES = [
     "mersenne",
     "md5",
 ]
-ARM64_EXPECTED_FAILURES = {}
+ARM64_FP_V2_CASES = [
+    "float",
+    "float_reg_spill",
+    "mandelbrot",
+    "sin",
+    "ray",
+    "ray3",
+    "3d",
+    "timesoftfloat",
+    "gen_alu_test",
+]
+ARM64_EXPECTED_FAILURES = {
+    "timesoftfloat": "SoftFloat helper cannot be strictly inlined",
+}
 CASE_RUN_TIMEOUTS = {
     "prime": 60,
     "hanoi": 90,
     "knight": 60,
+    "ray3": 120,
+    "3d": 20,
+    "timesoftfloat": 180,
+    "gen_alu_test": 300,
+    "gen_alu_generated": 300,
+}
+SPECIAL_CASE_MODES = {
+    "ray3": "stdout_and_file",
+    "3d": "smoke",
+    "timesoftfloat": "timing_shape",
+    "gen_alu_test": "generated_alu",
+    "gen_alu_generated": "generated_alu_output",
 }
 DISPATCH_CALL_RE = re.compile(r"\bbl\s+_?_*arm_lite_(?:cond_dispatch|dispatch_return|switch_dispatch)\b")
 FALLBACK_BRANCH_RE = re.compile(r"^\s*(?:b(?:\.[a-z]+)?|tbz|tbnz|cbz|cbnz)\s")
 UNRESOLVED_BLOCKADDR_RE = re.compile(r"^\s*\.quad\s+1\s*$")
+MOVLITE_SOFT_HELPER_RE = re.compile(r"@([A-Za-z0-9_]*movlite_soft_[A-Za-z0-9_]+)\b")
+SOFTFLOAT_HELPER_IR_RE = re.compile(
+    r"@(" + SOFTFLOAT_HELPER_SYMBOL_RE.pattern.strip("^$") + r")\b"
+)
 DISPATCH_FALLBACK_RE = re.compile(
     r"(^\s*bl\s+_?_*arm_lite_(?:cond_dispatch|dispatch_return|switch_dispatch)\b[^\n]*\n)"
     r"^\s*(?:b(?:\.[a-z]+)?|tbz|tbnz|cbz|cbnz)\s[^\n]*\n",
@@ -121,6 +154,36 @@ def default_cases_for_target(target: str | None = None) -> list[str]:
     if is_arm64_target(target):
         return list(ARM64_DEFAULT_CASES)
     return list(DEFAULT_CASES)
+
+
+def all_arm64_cases() -> list[str]:
+    return list(ARM64_DEFAULT_CASES) + list(ARM64_FP_V2_CASES)
+
+
+def get_legacy_cflags() -> list[str]:
+    return [
+        "-std=gnu89",
+        "-Wno-implicit-int",
+        "-Wno-implicit-function-declaration",
+        "-ffp-contract=off",
+    ]
+
+
+def special_case_mode(case: str) -> str | None:
+    return SPECIAL_CASE_MODES.get(case)
+
+
+def prepare_case_source(case: str, c_file: str, tmp: str) -> str:
+    if case != "ray":
+        return c_file
+    patched = os.path.join(tmp, "ray_compat.c")
+    with open(c_file, encoding="utf-8") as src:
+        text = src.read()
+    text = text.replace("int main(int argc, char *argv){",
+                        "int main(int argc, char **argv){")
+    with open(patched, "w", encoding="utf-8") as dst:
+        dst.write(text)
+    return patched
 
 
 def expected_failure_reason(case: str, target: str | None = None) -> str | None:
@@ -376,6 +439,27 @@ def run_cmd_code(
         return 1, "", str(e)
 
 
+def case_link_flags(case: str) -> list[str]:
+    if case == "3d":
+        return ["-lncurses"]
+    return []
+
+
+def output_has_timesoftfloat_shape(stdout: str) -> tuple[bool, str]:
+    required = ["ops/s: float32_add"]
+    missing = [needle for needle in required if needle not in stdout]
+    if missing:
+        return False, "missing timesoftfloat output lines: " + ", ".join(missing)
+    return True, "ok"
+
+
+def case_run_args(case: str) -> list[str]:
+    if case == "timesoftfloat":
+        explicit = os.environ.get("TIMESOFTFLOAT_ARGS", "").strip()
+        return explicit.split() if explicit else ["float32_add"]
+    return []
+
+
 def strip_dispatch_fallback_branches(asm_path: str) -> None:
     """删除紧跟 ARM-Lite dispatch call 后的 native fallback branch。"""
     with open(asm_path, encoding="utf-8") as src:
@@ -413,6 +497,30 @@ def check_movlite_asm(asm_path: str) -> tuple[bool, str]:
         mode = os.environ.get("MOVLITE_VERIFY_MODE", "strict").strip() or "strict"
         return check_movlite_asm_path(asm_path, mode=mode)
     return True, "ok"
+
+
+def check_no_movlite_soft_helpers_from_ir(text: str, path: str) -> tuple[bool, str]:
+    helpers = sorted(set(MOVLITE_SOFT_HELPER_RE.findall(text)))
+    if helpers:
+        return False, f"{path}: movlite_soft helper remains in prepared IR: {', '.join(helpers)}"
+    return True, "ok"
+
+
+def check_no_movlite_soft_helpers(ir_path: str) -> tuple[bool, str]:
+    with open(ir_path, encoding="utf-8") as f:
+        return check_no_movlite_soft_helpers_from_ir(f.read(), ir_path)
+
+
+def check_no_softfloat_helpers_from_ir(text: str, path: str) -> tuple[bool, str]:
+    helpers = sorted(set(SOFTFLOAT_HELPER_IR_RE.findall(text)))
+    if helpers:
+        return False, f"{path}: SoftFloat function remains in prepared IR: {', '.join(helpers)}"
+    return True, "ok"
+
+
+def check_no_softfloat_helpers(ir_path: str) -> tuple[bool, str]:
+    with open(ir_path, encoding="utf-8") as f:
+        return check_no_softfloat_helpers_from_ir(f.read(), ir_path)
 
 
 def test_one(
@@ -484,6 +592,37 @@ def _run_test_in_dir(
     extra_cflags: list[str],
     target_args: list[str],
 ) -> tuple[bool, str]:
+    c_file = prepare_case_source(case, c_file, tmp)
+    if special_case_mode(case) == "generated_alu":
+        generated_dir = os.path.join(tmp, "generated_alu")
+        os.makedirs(generated_dir, exist_ok=True)
+        gen_bin = os.path.join(tmp, "gen_alu_generator")
+        generated_c = os.path.join(generated_dir, "generated_alu.c")
+        legacy_cflags = get_legacy_cflags()
+        ok, out, err = run_cmd(
+            [clang, "-O0", c_file, "-o", gen_bin]
+            + target_args + legacy_cflags + extra_cflags,
+            cwd=tmp,
+        )
+        if not ok:
+            return False, f"gen_alu_test generator compile failed: {out}{err}"
+        code, generated, gen_err = run_cmd_code([gen_bin], cwd=tmp, timeout=60)
+        if code != 0:
+            return False, f"gen_alu_test generator failed: {gen_err}"
+        with open(generated_c, "w", encoding="utf-8") as f:
+            f.write(generated)
+        ok, msg = _run_test_in_dir(
+            "gen_alu_generated", generated_c, generated_dir, clang, opt, llc,
+            plugin, stubs, extra_cflags, target_args)
+        if not ok:
+            return ok, msg
+        out_mov = os.path.join(generated_dir, "out_mov.txt")
+        with open(out_mov, encoding="utf-8") as f:
+            mov_out = f.read()
+        if "FAIL" in mov_out:
+            return False, "generated ALU output contains FAIL"
+        return True, "ok"
+
     ir = os.path.join(tmp, f"{case}.ll")
     ir_mov = os.path.join(tmp, f"{case}_mov.ll")
     asm_mov = os.path.join(tmp, f"{case}_mov.s")
@@ -491,13 +630,16 @@ def _run_test_in_dir(
     bin_ref = os.path.join(tmp, f"{case}_ref")
     out_mov = os.path.join(tmp, "out_mov.txt")
     out_ref = os.path.join(tmp, "out_ref.txt")
-    legacy_cflags = ["-Wno-implicit-function-declaration"]
+    legacy_cflags = get_legacy_cflags()
+    link_flags = case_link_flags(case)
+    compile_timeout = run_timeout_for_case(case)
 
     # 1) clang -S -emit-llvm -o case.ll case.c
     ok, out, err = run_cmd(
         [clang, "-O0", "-S", "-emit-llvm", "-o", ir, c_file]
         + target_args + legacy_cflags + extra_cflags,
         cwd=tmp,
+        timeout=compile_timeout,
     )
     if not ok:
         return False, f"clang emit-llvm failed: {out}{err}"
@@ -507,9 +649,17 @@ def _run_test_in_dir(
     ok, out, err = run_cmd(
         [opt, "-load-pass-plugin", plugin, f"-passes={pass_name}", "-S", "-o", ir_mov, ir],
         cwd=tmp,
+        timeout=compile_timeout,
     )
     if not ok:
         return False, f"opt {pass_name} failed: {out}{err}"
+    if use_aarch64_movlite_llc():
+        ok_check, check_msg = check_no_movlite_soft_helpers(ir_mov)
+        if not ok_check:
+            return False, check_msg
+        ok_check, check_msg = check_no_softfloat_helpers(ir_mov)
+        if not ok_check:
+            return False, check_msg
 
     # 3) arm64 v1: llc 走 AArch64MovLite target 输出 .s，再由系统 ABI 链接；其它目标保留 IR 直链路径。
     if use_aarch64_movlite_llc():
@@ -523,6 +673,7 @@ def _run_test_in_dir(
                 asm_mov,
             ],
             cwd=tmp,
+            timeout=compile_timeout,
         )
         if not ok:
             return False, f"llc aarch64movlite failed: {out}{err}"
@@ -531,36 +682,87 @@ def _run_test_in_dir(
         if not ok_check:
             return False, f"movlite asm check failed: {check_msg}"
         ok, out, err = run_cmd(
-            [clang, "-target", get_movlite_link_target(), asm_mov, stubs, "-o", bin_mov] + extra_cflags,
+            [clang, "-target", get_movlite_link_target(), asm_mov, stubs, "-o", bin_mov]
+            + link_flags + extra_cflags,
             cwd=tmp,
+            timeout=compile_timeout,
         )
         if not ok:
             return False, f"clang asm link failed: {out}{err}"
         ok_check, check_msg = check_no_mov_helper_symbols(bin_mov, llvm_bin=os.path.dirname(clang))
         if not ok_check:
             return False, f"movlite binary check failed: {check_msg}"
+        ok_check, check_msg = check_no_softfloat_helper_symbols(
+            bin_mov,
+            llvm_bin=os.path.dirname(clang),
+        )
+        if not ok_check:
+            return False, f"movlite binary check failed: {check_msg}"
     else:
         ok, out, err = run_cmd(
-            [clang, ir_mov, stubs, "-o", bin_mov, "-O0"] + target_args + extra_cflags,
+            [clang, ir_mov, stubs, "-o", bin_mov, "-O0"]
+            + target_args + link_flags + extra_cflags,
             cwd=tmp,
+            timeout=compile_timeout,
         )
         if not ok:
             return False, f"clang link failed: {out}{err}"
 
     # 4) 运行 mov 版并捕获 stdout（x86_64 在 ARM Mac 上用 arch -x86_64）
     run_timeout = run_timeout_for_case(case)
-    mov_code, mov_stdout, mov_stderr = run_cmd_code(get_run_mov_cmd(bin_mov), cwd=tmp, timeout=run_timeout)
+    mov_code, mov_stdout, mov_stderr = run_cmd_code(
+        get_run_mov_cmd(bin_mov) + case_run_args(case),
+        cwd=tmp,
+        timeout=run_timeout,
+    )
     with open(out_mov, "w", encoding="utf-8") as f:
         f.write(mov_stdout)
 
+    mode = special_case_mode(case)
+    if mode == "smoke":
+        if mov_code not in (0, 124):
+            return False, (
+                f"smoke run failed: exit={mov_code}\n"
+                f"--- stderr\n{mov_stderr}"
+            )
+        return True, "ok"
+    if mode == "timing_shape":
+        if mov_code != 0:
+            return False, (
+                f"timesoftfloat failed: exit={mov_code}\n"
+                f"--- stderr\n{mov_stderr}"
+            )
+        return output_has_timesoftfloat_shape(mov_stdout)
+    if mode == "generated_alu_output":
+        if mov_code != 0:
+            return False, (
+                f"generated ALU failed: exit={mov_code}\n"
+                f"--- stderr\n{mov_stderr}"
+            )
+        if "FAIL" in mov_stdout:
+            return False, "generated ALU output contains FAIL"
+        return True, "ok"
+    mov_image = None
+    if mode == "stdout_and_file":
+        candidate = os.path.join(tmp, "image.ppm")
+        if os.path.exists(candidate):
+            mov_image = os.path.join(tmp, "image_mov.ppm")
+            os.replace(candidate, mov_image)
+
     # 5) 参考：正常编译运行
     ok_ref, _, err_ref = run_cmd(
-        [clang, "-O0", c_file, "-o", bin_ref] + target_args + legacy_cflags + extra_cflags,
+        [clang, "-O0", c_file, "-o", bin_ref]
+        + target_args + legacy_cflags + link_flags + extra_cflags,
         cwd=tmp,
+        timeout=compile_timeout,
     )
     if not ok_ref:
         return False, f"reference clang failed: {err_ref}"
-    ref_code, ref_stdout, ref_stderr = run_cmd_code(get_run_mov_cmd(bin_ref), cwd=tmp, timeout=run_timeout)
+    ref_code, ref_stdout, ref_stderr = run_cmd_code(
+        get_run_mov_cmd(bin_ref) + case_run_args(case),
+        cwd=tmp,
+        timeout=run_timeout,
+    )
     with open(out_ref, "w", encoding="utf-8") as f:
         f.write(ref_stdout)
 
@@ -576,6 +778,16 @@ def _run_test_in_dir(
         )
     if mov_out != ref_out:
         return False, f"output diff:\n--- mov\n{mov_out}\n--- ref\n{ref_out}"
+    if mode == "stdout_and_file":
+        ref_image_path = os.path.join(tmp, "image.ppm")
+        if not mov_image or not os.path.exists(ref_image_path):
+            return False, "ray3 image.ppm missing from mov or reference run"
+        with open(ref_image_path, "rb") as f:
+            ref_image = f.read()
+        with open(mov_image, "rb") as f:
+            mov_image_bytes = f.read()
+        if mov_image_bytes != ref_image:
+            return False, "ray3 image.ppm diff"
     return True, "ok"
 
 
@@ -583,6 +795,7 @@ def parse_args() -> tuple[str | None, list[str]]:
     """解析 -o/--output-dir 与用例名，返回 (output_dir 或 None, 用例列表)。"""
     args = sys.argv[1:]
     output_dir = None
+    use_all_arm64 = False
     rest = []
     i = 0
     while i < len(args):
@@ -593,11 +806,20 @@ def parse_args() -> tuple[str | None, list[str]]:
             output_dir = os.path.abspath(args[i + 1])
             i += 2
             continue
+        if args[i] == "--all-arm64":
+            use_all_arm64 = True
+            i += 1
+            continue
         if args[i].startswith("-"):
             print(f"未知选项: {args[i]}", file=sys.stderr)
             sys.exit(1)
         rest.append(args[i])
         i += 1
+    if use_all_arm64 and rest:
+        print("错误: --all-arm64 不能与显式用例名同时使用", file=sys.stderr)
+        sys.exit(1)
+    if use_all_arm64:
+        return output_dir, all_arm64_cases()
     return output_dir, rest if rest else default_cases_for_target()
 
 
