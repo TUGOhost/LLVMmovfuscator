@@ -1,5 +1,7 @@
 # AArch64MovLite v1 实现汇总
 
+English version: [AARCH64_MOVLITE_V1_IMPLEMENTATION.md](AARCH64_MOVLITE_V1_IMPLEMENTATION.md)
+
 本文汇总当前 ARM64 mov-style 混淆闭环的实现状态。目标不是声明已经实现了严格的 pure-mov 后端，而是记录 v1 已经跑通的工程链路、关键取舍、验证方式和后续边界。
 
 ## 1. 目标
@@ -34,7 +36,9 @@ Clang frontend
   生成 -O0 LLVM IR
 
 MovOnlyPass / aarch64-movlite-prepare
-  把用户语义中的 i32 算术/比较直接展开，把 br/switch 降到 inline asm block-id dispatch
+  把用户语义中的 i32 算术/比较直接展开
+  将 engineering v2 scalar floating point 通过 strict-inline SoftFloat bitcode lowering
+  把 br/switch 降到 inline asm block-id dispatch
 
 AArch64MovLite LLVM target
   复用 AArch64 backend 输出 arm64 汇编，使 llc 能识别独立 target/triple
@@ -285,10 +289,12 @@ __arm_lite_switch_dispatch
 
 位置：
 
-- `tests/cases/basic_c/int_arith.c`
 - `tests/cases/basic_c/control_switch_recursion.c`
+- `tests/cases/basic_c/int_arith.c`
 - `tests/cases/basic_c/memory_io_heap.c`
 - `tests/cases/basic_c/memory_io_heap.stdin`
+- `tests/cases/basic_c/pointer_order.c`
+- `tests/cases/basic_c/scalar_fp.c`
 
 覆盖点：
 
@@ -307,6 +313,7 @@ __arm_lite_switch_dispatch
 - 字符串字面量
 - malloc/free
 - printf/getchar
+- scalar `float`/`double` 算术、比较、cast，以及 strict-inline SoftFloat v2 符号检查
 
 runner：
 
@@ -315,15 +322,19 @@ runner：
 命令：
 
 ```bash
-LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic-inline-dispatch
+LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
 ```
 
-当前结果：
+LLVM 与 runtime build 产物齐全时的预期结果：
 
 ```text
 PASS control_switch_recursion
 PASS int_arith
 PASS memory_io_heap
+PASS pointer_order
+PASS scalar_fp
+
+all passed: 5 cases
 ```
 
 ### 6.2 movfuscator validation runner
@@ -341,38 +352,53 @@ llc -march=aarch64movlite -mtriple=aarch64movlite-apple-macosx
 clang -target arm64-apple-macosx link runtime
 ```
 
-并比较 stdout 与 exit code。
+对 deterministic 用例比较 stdout 与 exit code。默认使用内置 ARM64 validation 子集；只有在需要主动对比外部 validation 树时才设置 `MOVFUSCATOR=/path/to/movfuscator`。
+
+ARM64 默认 validation 集：
+
+```text
+hello, prime, arithmetic, crc32, hanoi, sudoku, nqueens, knight, e, pi, s2, mersenne, md5
+```
+
+Scalar FP v2 validation 集：
+
+```text
+float, float_reg_spill, mandelbrot, sin, ray, ray3, 3d, timesoftfloat, gen_alu_test
+```
+
+`timesoftfloat` 会直接取址 SoftFloat 函数，因此作为 strict-inline 预期排除项处理。`ray3` 同时比较 stdout 与 `image.ppm`；`3d` 是无限交互式 ncurses 程序，因此使用限时启动 smoke；`gen_alu_test` 会先生成 C，再运行第二阶段 ALU C 测试。
 
 命令：
 
 ```bash
-MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
-  python3 tests/run_movfuscator_tests.py -o artifacts/movf-inline-dispatch hello prime arithmetic
-```
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py
 
-当前结果：
-
-```text
-PASS hello
-PASS prime
-PASS arithmetic
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
 ```
 
 ### 6.3 pytest
 
-命令：
+当前 pytest 覆盖 runner 默认列表、符号检查、strict assembly verifier 行为、MovLite runtime 语义、SoftFloat wrapper bit-pattern 保留，以及部分集成用例。轻量 collect-only 不需要 build 产物：
+
+```bash
+python3 -m pytest --collect-only -q tests/
+```
+
+当前收集结果：
+
+```text
+22 tests collected
+```
+
+完整 pytest 执行仍需要完整 build 产物与可运行目标环境：
 
 ```bash
 python3 -m pytest tests/ -v
 ```
 
-当前结果：
-
-```text
-8 passed
-```
-
-其中 Unicorn 示例测试已适配 Unicorn 2.x：最小执行用例只执行 `mov` 指令，不再依赖未设置返回地址的 `ret` / `bx lr`。
+当前测试框架不依赖 Unicorn Engine。
 
 ## 7. 构建命令
 
@@ -402,23 +428,24 @@ build/runtime/libmov_runtime_stubs.a
 basic C suite 产物：
 
 ```text
-artifacts/basic-inline-dispatch/int_arith/int_arith_ref
-artifacts/basic-inline-dispatch/int_arith/int_arith_movlite
-artifacts/basic-inline-dispatch/control_switch_recursion/control_switch_recursion_ref
-artifacts/basic-inline-dispatch/control_switch_recursion/control_switch_recursion_movlite
-artifacts/basic-inline-dispatch/memory_io_heap/memory_io_heap_ref
-artifacts/basic-inline-dispatch/memory_io_heap/memory_io_heap_movlite
+artifacts/basic_c/int_arith/int_arith_ref
+artifacts/basic_c/int_arith/int_arith_movlite
+artifacts/basic_c/pointer_order/pointer_order_ref
+artifacts/basic_c/pointer_order/pointer_order_movlite
+artifacts/basic_c/scalar_fp/scalar_fp_ref
+artifacts/basic_c/scalar_fp/scalar_fp_movlite
 ```
 
 movfuscator validation 产物：
 
 ```text
-artifacts/movf-inline-dispatch/hello/hello_ref
-artifacts/movf-inline-dispatch/hello/hello_mov
-artifacts/movf-inline-dispatch/prime/prime_ref
-artifacts/movf-inline-dispatch/prime/prime_mov
-artifacts/movf-inline-dispatch/arithmetic/arithmetic_ref
-artifacts/movf-inline-dispatch/arithmetic/arithmetic_mov
+artifacts/movfuscator_validation/hello/hello_ref
+artifacts/movfuscator_validation/hello/hello_mov
+artifacts/movfuscator_validation/prime/prime_ref
+artifacts/movfuscator_validation/prime/prime_mov
+artifacts/movfuscator_validation/ray3/image.ppm
+artifacts/movfuscator_validation/ray3/image_mov.ppm
+artifacts/movfuscator_validation/gen_alu_test/generated_alu/generated_alu.c
 ```
 
 同目录通常还保留：
@@ -427,8 +454,8 @@ artifacts/movf-inline-dispatch/arithmetic/arithmetic_mov
 *.ll
 *_movlite.ll / *_mov.ll
 *_movlite.s / *_mov.s
-*.o
-stdout capture
+可用二进制
+out_ref.txt / out_mov.txt
 ```
 
 ## 9. 当前边界
@@ -441,8 +468,8 @@ stdout capture
 - AArch64 算术/比较位置已从 `__mov_*` helper call 改为 direct IR 展开；
 - `.s -> clang link -> native arm64 executable` 路径跑通；
 - basic C suite 全部通过双轨执行比对；
-- `hello/prime/arithmetic` 全部通过双轨执行比对；
-- 当 `MOVFUSCATOR` 指向本地完整 validation 树时，scalar FP v2 strict-inline 验证通过 `float`、`float_reg_spill`、`mandelbrot`、`sin`、`ray`、`ray3`、`3d` 与两阶段 `gen_alu_test`；`timesoftfloat` 因直接取址 SoftFloat 函数而排除；
+- ARM64 默认 validation 集全部通过双轨执行比对：`hello`、`prime`、`arithmetic`、`crc32`、`hanoi`、`sudoku`、`nqueens`、`knight`、`e`、`pi`、`s2`、`mersenne`、`md5`；
+- 内置 validation 子集覆盖 scalar FP v2 strict-inline 验证：`float`、`float_reg_spill`、`mandelbrot`、`sin`、`ray`、`ray3`、`3d` 与两阶段 `gen_alu_test`；`timesoftfloat` 因直接取址 SoftFloat 函数而作为预期排除项；
 - runner 会检查残留 dispatch helper call、unresolved block table entry、最终 binary 中的 `__mov_*` helper 符号与 SoftFloat 函数符号。
 
 仍未完成或属于后续阶段：

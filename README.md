@@ -16,7 +16,7 @@ Chinese version: [README.zh-cn.md](README.zh-cn.md)
 | **docs/DESIGN.md** | LLVM implementation design and phase plan. Recommended first read. |
 | **docs/AARCH64_MOVLITE_V1_IMPLEMENTATION.md** | AArch64MovLite v1 implementation summary, tradeoffs, verification commands, and current boundaries. |
 | **movfuscator/** | Local clone of the original M/o/Vfuscator. It is not committed to Git and is used as reference material and validation case source. |
-| **tests/** | Unicorn example tests, the movfuscator validation runner, and AArch64MovLite basic C dual-execution comparison. |
+| **tests/** | Local tests, static checks, C semantics tests, the movfuscator validation runner, and AArch64MovLite basic C dual-execution comparison. |
 
 ## Goals
 

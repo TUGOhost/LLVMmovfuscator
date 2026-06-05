@@ -37,6 +37,7 @@ Clang frontend
 
 MovOnlyPass / aarch64-movlite-prepare
   expands user-level i32 arithmetic/comparisons directly
+  lowers engineering v2 scalar floating point through strict-inline SoftFloat bitcode
   lowers br/switch to inline-asm block-id dispatch
 
 AArch64MovLite LLVM target
@@ -291,10 +292,12 @@ A previous issue was that the static archive preferred the weak C fallback in `m
 
 Location:
 
-- `tests/cases/basic_c/int_arith.c`
 - `tests/cases/basic_c/control_switch_recursion.c`
+- `tests/cases/basic_c/int_arith.c`
 - `tests/cases/basic_c/memory_io_heap.c`
 - `tests/cases/basic_c/memory_io_heap.stdin`
+- `tests/cases/basic_c/pointer_order.c`
+- `tests/cases/basic_c/scalar_fp.c`
 
 Coverage:
 
@@ -313,6 +316,7 @@ Coverage:
 - string literals
 - malloc/free
 - printf/getchar
+- scalar `float`/`double` arithmetic, comparisons, casts, and strict-inline SoftFloat v2 symbol checks
 
 Runner:
 
@@ -321,15 +325,19 @@ Runner:
 Command:
 
 ```bash
-LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic-inline-dispatch
+LLVM_BIN=$PWD/build-llvm/bin python3 tests/run_basic_c_tests.py -o artifacts/basic_c
 ```
 
-Current result:
+Expected result when the LLVM and runtime build outputs are present:
 
 ```text
 PASS control_switch_recursion
 PASS int_arith
 PASS memory_io_heap
+PASS pointer_order
+PASS scalar_fp
+
+all passed: 5 cases
 ```
 
 ### 6.2 movfuscator Validation Runner
@@ -347,38 +355,53 @@ llc -march=aarch64movlite -mtriple=aarch64movlite-apple-macosx
 clang -target arm64-apple-macosx link runtime
 ```
 
-It compares stdout and exit code.
+It compares stdout and exit code for deterministic cases. The built-in ARM64 validation subset is used by default; set `MOVFUSCATOR=/path/to/movfuscator` only when intentionally comparing against an external validation tree.
 
-Command:
-
-```bash
-MOVFUSCATOR=$PWD/movfuscator TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
-  python3 tests/run_movfuscator_tests.py -o artifacts/movf-inline-dispatch hello prime arithmetic
-```
-
-Current result:
+ARM64 default validation set:
 
 ```text
-PASS hello
-PASS prime
-PASS arithmetic
+hello, prime, arithmetic, crc32, hanoi, sudoku, nqueens, knight, e, pi, s2, mersenne, md5
+```
+
+Scalar FP v2 validation set:
+
+```text
+float, float_reg_spill, mandelbrot, sin, ray, ray3, 3d, timesoftfloat, gen_alu_test
+```
+
+`timesoftfloat` directly takes SoftFloat function addresses and is treated as an expected strict-inline exclusion. `ray3` compares stdout plus `image.ppm`; `3d` uses bounded startup smoke because it is an infinite interactive ncurses program; `gen_alu_test` generates and then runs a second-stage ALU C test.
+
+Commands:
+
+```bash
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py
+
+TARGET=arm64-apple-macosx LLVM_BIN=$PWD/build-llvm/bin \
+  python3 tests/run_movfuscator_tests.py --all-arm64 -o artifacts/movfuscator_validation
 ```
 
 ### 6.3 pytest
 
-Command:
+Current pytest coverage includes runner defaults, symbol checks, strict assembly verifier behavior, MovLite runtime semantics, SoftFloat wrapper bit-pattern preservation, and selected integration cases. Lightweight collection does not require build outputs:
+
+```bash
+python3 -m pytest --collect-only -q tests/
+```
+
+Current collection:
+
+```text
+22 tests collected
+```
+
+Full pytest execution still requires complete build outputs and a runnable target environment for the pipeline tests:
 
 ```bash
 python3 -m pytest tests/ -v
 ```
 
-Current result:
-
-```text
-8 passed
-```
-
-The Unicorn example tests have been adapted for Unicorn 2.x. Minimal execution cases now execute only `mov` instructions and no longer rely on `ret` / `bx lr` without an initialized return address.
+The current test framework does not depend on Unicorn Engine.
 
 ## 7. Build Commands
 
@@ -408,23 +431,24 @@ build/runtime/libmov_runtime_stubs.a
 basic C suite artifacts:
 
 ```text
-artifacts/basic-inline-dispatch/int_arith/int_arith_ref
-artifacts/basic-inline-dispatch/int_arith/int_arith_movlite
-artifacts/basic-inline-dispatch/control_switch_recursion/control_switch_recursion_ref
-artifacts/basic-inline-dispatch/control_switch_recursion/control_switch_recursion_movlite
-artifacts/basic-inline-dispatch/memory_io_heap/memory_io_heap_ref
-artifacts/basic-inline-dispatch/memory_io_heap/memory_io_heap_movlite
+artifacts/basic_c/int_arith/int_arith_ref
+artifacts/basic_c/int_arith/int_arith_movlite
+artifacts/basic_c/pointer_order/pointer_order_ref
+artifacts/basic_c/pointer_order/pointer_order_movlite
+artifacts/basic_c/scalar_fp/scalar_fp_ref
+artifacts/basic_c/scalar_fp/scalar_fp_movlite
 ```
 
 movfuscator validation artifacts:
 
 ```text
-artifacts/movf-inline-dispatch/hello/hello_ref
-artifacts/movf-inline-dispatch/hello/hello_mov
-artifacts/movf-inline-dispatch/prime/prime_ref
-artifacts/movf-inline-dispatch/prime/prime_mov
-artifacts/movf-inline-dispatch/arithmetic/arithmetic_ref
-artifacts/movf-inline-dispatch/arithmetic/arithmetic_mov
+artifacts/movfuscator_validation/hello/hello_ref
+artifacts/movfuscator_validation/hello/hello_mov
+artifacts/movfuscator_validation/prime/prime_ref
+artifacts/movfuscator_validation/prime/prime_mov
+artifacts/movfuscator_validation/ray3/image.ppm
+artifacts/movfuscator_validation/ray3/image_mov.ppm
+artifacts/movfuscator_validation/gen_alu_test/generated_alu/generated_alu.c
 ```
 
 The same directories usually also keep:
@@ -433,8 +457,8 @@ The same directories usually also keep:
 *.ll
 *_movlite.ll / *_mov.ll
 *_movlite.s / *_mov.s
-*.o
-stdout capture
+executables where available
+out_ref.txt / out_mov.txt
 ```
 
 ## 9. Current Boundary
@@ -447,8 +471,8 @@ Completed:
 - AArch64 arithmetic/comparison sites have moved from `__mov_*` helper calls to direct IR expansion;
 - the `.s -> clang link -> native arm64 executable` path works;
 - the full basic C suite passes dual-path execution comparison;
-- `hello`, `prime`, and `arithmetic` pass dual-path execution comparison;
-- scalar FP v2 strict-inline validation passes for `float`, `float_reg_spill`, `mandelbrot`, `sin`, `ray`, `ray3`, `3d`, and two-stage `gen_alu_test` when `MOVFUSCATOR` points at the full local validation tree; `timesoftfloat` is excluded because it directly takes SoftFloat function addresses;
+- the ARM64 default validation set passes dual-path execution comparison: `hello`, `prime`, `arithmetic`, `crc32`, `hanoi`, `sudoku`, `nqueens`, `knight`, `e`, `pi`, `s2`, `mersenne`, and `md5`;
+- scalar FP v2 strict-inline validation is covered by the built-in validation subset: `float`, `float_reg_spill`, `mandelbrot`, `sin`, `ray`, `ray3`, `3d`, and two-stage `gen_alu_test`; `timesoftfloat` is an expected exclusion because it directly takes SoftFloat function addresses;
 - the runner checks for remaining dispatch helper calls, unresolved block-table entries, `__mov_*` helper symbols, and SoftFloat function symbols in final binaries.
 
 Not complete or later-stage:

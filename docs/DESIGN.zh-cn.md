@@ -1,5 +1,7 @@
 # 基于 LLVM 实现 M/o/Vfuscator 功能 — 设计说明
 
+English version: [DESIGN.md](DESIGN.md)
+
 ## 1. 目标
 
 借助 **LLVM** 实现 [M/o/Vfuscator](https://github.com/xoreaxeaxeax/movfuscator) 思路的 mov-style 混淆能力。当前工程主线已经转向 ARM：在 Apple Silicon macOS 上实现 **AArch64MovLite**，把 C 程序中的用户语义算术/比较直接展开，把控制流降到 ARM-Lite dispatch，再输出可原生运行的 arm64 Mach-O 可执行文件。
@@ -110,9 +112,9 @@
 
 ## 7. 小结
 
-- **目标**：在 LLVM 上实现“C → 仅 mov 的 x86 程序”，与 M/o/Vfuscator 行为兼容、并可复用其 crt、数据表与 post 脚本。
+- **目标**：优先实现 LLVM-based mov-style obfuscation 的 ARM/AArch64MovLite 路径，同时把原版 x86 M/o/Vfuscator 的行为、CRT、数据表与 post 脚本作为兼容参考。
 - **首选起步**：方案 B（IR 替换 + 运行时）或方案 D（独立 mov 代码生成器 + Clang），先实现整数与控制流，再对齐运行时与数据布局。
-- **后续**：视需要引入 MachineInstr 层 + 自定义 AsmPrinter（方案 C），或新 Target（方案 A），以更好融入 LLVM 生态并严格保证“仅 mov”输出。
+- **后续**：视需要引入 MachineInstr 层 + 自定义 AsmPrinter（方案 C）或新 Target（方案 A），以更好融入 LLVM 生态并更严格保证 mov/data-transfer-style 输出。
 
 当前仓库中的 `movfuscator/` 目录作为参考实现与测试来源保留；LLVM active prototype 位于 `src/`，vendored LLVM target patch 位于 `llvm-project-21.1.8/llvm`。
 
